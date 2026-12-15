@@ -135,14 +135,16 @@ impl SolveApp {
         let worker = {
             let vfs_context = solidcraft_engine::io::vfs::ThreadContext::current();
             let wake = self.hosted_wake.clone();
+            let track_worker = self.hosted_mode;
             match std::thread::Builder::new().name("feature edit".into()).stack_size(8 * 1024 * 1024).spawn(move || {
+                // Declared FIRST so `_wake_on_drop` drops LAST (after `tx` sends or disconnects on panic).
+                let _wake_on_drop = crate::HostedWakeOnDrop(wake);
+                let tx = tx;
                 let result = vfs_context.run(compute);
                 let _ = tx.send(result);
-                if let Some(wake) = wake {
-                    wake();
-                }
+                drop(tx);
             }) {
-                Ok(handle) => Some(handle),
+                Ok(handle) => track_worker.then_some(handle),
                 Err(error) => {
                     self.set_status(format!("could not prepare feature editor: {error}"), true);
                     return;
@@ -182,7 +184,9 @@ impl SolveApp {
                 }
                 Some(Ok((original, _))) => {
                     #[cfg(not(target_arch = "wasm32"))]
-                    if let Some(handle) = pending.take_worker() {
+                    if self.hosted_mode
+                        && let Some(handle) = pending.take_worker()
+                    {
                         finished_handles.push(handle);
                     }
                     let _ = slot.session.restore_editor(&pending.source, original);
@@ -190,7 +194,9 @@ impl SolveApp {
                 }
                 Some(Err(_)) => {
                     #[cfg(not(target_arch = "wasm32"))]
-                    if let Some(handle) = pending.take_worker() {
+                    if self.hosted_mode
+                        && let Some(handle) = pending.take_worker()
+                    {
                         finished_handles.push(handle);
                     }
                     finished_background = true;
@@ -213,7 +219,9 @@ impl SolveApp {
             return (true, finished_background);
         };
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(handle) = pending.take_worker() {
+        if self.hosted_mode
+            && let Some(handle) = pending.take_worker()
+        {
             self.finished_workers.push(handle);
         }
         use crate::operations::{Outcome, ended};

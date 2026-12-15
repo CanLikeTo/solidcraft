@@ -733,6 +733,21 @@ impl Default for UiState {
 /// loop wakes without polling or painted frames.
 pub type HostedWakeFn = std::sync::Arc<dyn Fn() + Send + Sync>;
 
+/// Invokes a hosted wake callback on drop so both normal worker completion and panic unwinds wake
+/// the owner thread strictly *after* any channel sender declared later in the same scope has been
+/// dropped/disconnected.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct HostedWakeOnDrop(pub(crate) Option<HostedWakeFn>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for HostedWakeOnDrop {
+    fn drop(&mut self) {
+        if let Some(wake) = self.0.take() {
+            wake();
+        }
+    }
+}
+
 /// Explicit host configuration for running [`SolveApp`] without a desktop window, GPU device,
 /// or ambient desktop side effects (D02 / M0/T02 / M1/T03).
 #[derive(Clone, Default)]
@@ -1676,7 +1691,7 @@ impl SolveApp {
         let mut app = SolveApp {
             panel_runtime: None,
             notice_frame: Default::default(),
-            ui_runtime: modules::runtime(),
+            ui_runtime: if is_hosted { crate::ui_intent::Runtime::default() } else { modules::runtime() },
             module_presentation: Default::default(),
             panel_content_frame: None,
             panel_layout_preferences: panel_runtime::PanelLayoutPreferences::default(),

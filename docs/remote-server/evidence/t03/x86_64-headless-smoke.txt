@@ -3,10 +3,10 @@
 # Emulation disclosure: functional verification only; zero performance conclusions drawn from QEMU runs.
 
 === environment ===
-Linux a438819b8533 7.3.0-7-1-ARCH #1 SMP PREEMPT_DYNAMIC Fri, 04 Dec 2026 10:02:13 +0000 x86_64 GNU/Linux
+Linux c6dc50e99a88 7.3.0-7-1-ARCH #1 SMP PREEMPT_DYNAMIC Fri, 04 Dec 2026 10:02:13 +0000 x86_64 GNU/Linux
 4096
-/workspace/target/x86_64-unknown-linux-gnu/ci/solidcraft: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=cf785565917a4d87c0f50c5a71f71f926c26485b, for GNU/Linux 3.2.0, with debug_info, not stripped
-4d8bd584ebe69c5345d1c524e76f6c2384e1e87d1a9a3a8d2bc25dafa01e4207  /workspace/target/x86_64-unknown-linux-gnu/ci/solidcraft
+/workspace/target/x86_64-unknown-linux-gnu/ci/solidcraft: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=d924f5d11f204d490ff7cd9062821b37ede197c9, for GNU/Linux 3.2.0, with debug_info, not stripped
+f252fa2df3524092d627c02bc1d0688b2f9bae2504af759437f4d2344a03bff0  /workspace/target/x86_64-unknown-linux-gnu/ci/solidcraft
 === 1. --serve --help ===
 usage: solidcraft --serve --workspace DIR [--listen ADDR] [--help] [--version]
 
@@ -29,7 +29,7 @@ exit=0
 solidcraft 0.64.0
 exit=0
 === 3. flag conflict & loopback validation ===
-$ solidcraft --serve --sample --workspace /tmp/t03-smoke.o0Calf/unused
+$ solidcraft --serve --sample --workspace /tmp/t03-smoke.Nv7rNj/unused
 error: conflicting mode flags: `--sample` cannot be combined with `--serve`
 exit=1
 $ solidcraft --cli --serve
@@ -38,16 +38,16 @@ exit=1
 $ solidcraft --listen 127.0.0.1:0
 error: `--listen` requires `--serve`
 exit=1
-$ solidcraft --serve --workspace /tmp/t03-smoke.o0Calf/unused --listen localhost:8080
+$ solidcraft --serve --workspace /tmp/t03-smoke.Nv7rNj/unused --listen localhost:8080
 error: invalid --listen address `localhost:8080`: expected a numeric loopback IP:PORT (for example 127.0.0.1:8080 or [::1]:8080); hostnames including `localhost` are rejected
 exit=1
-$ solidcraft --serve --workspace /tmp/t03-smoke.o0Calf/unused --listen 0.0.0.0:8080
+$ solidcraft --serve --workspace /tmp/t03-smoke.Nv7rNj/unused --listen 0.0.0.0:8080
 error: refusing non-loopback --listen address `0.0.0.0:8080`: server mode binds only to loopback addresses (127.0.0.0/8 or ::1)
 exit=1
-$ solidcraft --serve --workspace /tmp/t03-smoke.o0Calf/unused --max-file-size 2GB
+$ solidcraft --serve --workspace /tmp/t03-smoke.Nv7rNj/unused --max-file-size 2GB
 error: `--max-file-size` is not supported in `--serve` mode
 exit=1
-$ solidcraft --serve --workspace /tmp/t03-smoke.o0Calf/unused --debug
+$ solidcraft --serve --workspace /tmp/t03-smoke.Nv7rNj/unused --debug
 error: `--debug` is not supported in `--serve` mode
 exit=1
 === 4. preserved --cli dispatch ===
@@ -58,36 +58,36 @@ exit=1
     "icon": "box",
 === 5. headless --serve launch (relative workspace, ephemeral loopback port, poisoned desktop env) ===
 solidcraft serve ready
-server_epoch=8f49da851ad5418fe2315893b85dda164b331032cb9ddd90724f702f154270f0
-listen=127.0.0.1:36179
-workspace=/tmp/t03-smoke.o0Calf/workspace
+server_epoch=298971aac24d7899db572c44a04875fc9cf0d4e7ec3f73f1cba2741479153dd9
+listen=127.0.0.1:41305
+workspace=/tmp/t03-smoke.Nv7rNj/workspace
 http=unavailable (M1/T03 lifecycle foundation; HTTP transport arrives in T04)
 persistence=in_memory_only (recovery unavailable at M1/T03)
 === 6. workspace permissions & env isolation check ===
-700 /tmp/t03-smoke.o0Calf/workspace
-700 /tmp/t03-smoke.o0Calf/workspace/.solidcraft-server
-600 /tmp/t03-smoke.o0Calf/workspace/.solidcraft-server/lock
-700 /tmp/t03-smoke.o0Calf/workspace/.solidcraft-server/import-cache
+700 /tmp/t03-smoke.Nv7rNj/workspace
+700 /tmp/t03-smoke.Nv7rNj/workspace/.solidcraft-server
+600 /tmp/t03-smoke.Nv7rNj/workspace/.solidcraft-server/lock
+700 /tmp/t03-smoke.Nv7rNj/workspace/.solidcraft-server/import-cache
 poison-settings entries: 0
 poison-recovery entries: 0
 poison-cache entries: 0
 === 7. lock contention (direct and via symlink alias) ===
-error: workspace `/tmp/t03-smoke.o0Calf/workspace` is already owned by another running SolidCraft server process (exclusive lock held on `/tmp/t03-smoke.o0Calf/workspace/.solidcraft-server/lock`)
+error: workspace `/tmp/t03-smoke.Nv7rNj/workspace` is already owned by another running SolidCraft server process (exclusive lock held on `/tmp/t03-smoke.Nv7rNj/workspace/.solidcraft-server/lock`)
 direct-contender exit=1
-error: workspace `/tmp/t03-smoke.o0Calf/workspace` is already owned by another running SolidCraft server process (exclusive lock held on `/tmp/t03-smoke.o0Calf/workspace/.solidcraft-server/lock`)
+error: workspace `/tmp/t03-smoke.Nv7rNj/workspace` is already owned by another running SolidCraft server process (exclusive lock held on `/tmp/t03-smoke.Nv7rNj/workspace/.solidcraft-server/lock`)
 symlink-contender exit=1
 === 8. graceful SIGTERM shutdown ===
 server exit=0
 --- stderr (RUST_LOG=info) ---
 [info solidcraft_ui_egui::issue_report::ticket] command document.units
 [info solidcraft::serve::signals] serve: signal 15 received; stopping new admission and waiting for active work to settle (in-memory session; recovery unavailable at M1/T03)
-[info solidcraft::serve] serve: shutdown complete (server_epoch=8f49da851ad5418fe2315893b85dda164b331032cb9ddd90724f702f154270f0, revision=1, discarded_idle_draft=false, workers_reaped=0, persistence=in_memory_only)
--rw------- 1 root root 0 Dec 15 19:13 /tmp/t03-smoke.o0Calf/workspace/.solidcraft-server/lock
+[info solidcraft::serve] serve: shutdown complete (server_epoch=298971aac24d7899db572c44a04875fc9cf0d4e7ec3f73f1cba2741479153dd9, revision=1, discarded_idle_draft=false, workers_reaped=0, persistence=in_memory_only)
+-rw------- 1 root root 0 Dec 15 22:49 /tmp/t03-smoke.Nv7rNj/workspace/.solidcraft-server/lock
 === 9. immediate lock reacquisition after clean shutdown ===
 solidcraft serve ready
-server_epoch=4c532f5435bc31711cb0aaa06fdac0797dc2cae34a9475282d4b50a522b83345
-listen=[::1]:35343
-workspace=/tmp/t03-smoke.o0Calf/workspace
+server_epoch=9cea6878af661273552afc9d2d9e35f7dae743ab9859759e5db3172ede111cc1
+listen=[::1]:36007
+workspace=/tmp/t03-smoke.Nv7rNj/workspace
 http=unavailable (M1/T03 lifecycle foundation; HTTP transport arrives in T04)
 persistence=in_memory_only (recovery unavailable at M1/T03)
 server2 exit=0

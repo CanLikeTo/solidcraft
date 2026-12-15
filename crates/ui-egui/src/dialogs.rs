@@ -1286,11 +1286,12 @@ pub(crate) fn begin_applying(app: &SolveApp, d: &Dialog) -> Option<Applying> {
     let cmds = computation.cmds.clone();
     let wake = app.hosted_wake.clone();
     let cancel_on_drop = !app.hosted_mode;
+    let track_worker = app.hosted_mode;
     #[cfg(any(test, feature = "test-support"))]
     let hosted_hook = app.hosted_apply_hook.clone();
     #[cfg(test)]
     let gate = app.apply_gate.clone();
-    Some(start_applying(cmds, display_quality(app), crate::now_ms(), wait, wake, cancel_on_drop, move || {
+    Some(start_applying(cmds, display_quality(app), crate::now_ms(), wait, wake, cancel_on_drop, track_worker, move || {
         let result = computation.compute();
         #[cfg(any(test, feature = "test-support"))]
         if let Some(hook) = hosted_hook {
@@ -1312,6 +1313,7 @@ fn start_applying(
     wait: std::time::Duration,
     wake: Option<crate::HostedWakeFn>,
     cancel_on_drop: bool,
+    track_worker: bool,
     compute: impl FnOnce() -> Result<solidcraft_engine::ComputedCommands, String> + Send + 'static,
 ) -> Applying {
     let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
@@ -1323,6 +1325,10 @@ fn start_applying(
     // 2 MiB default child-thread stack.
     let worker = std::thread::Builder::new().name("apply".into()).stack_size(8 * 1024 * 1024);
     let worker = worker.spawn(move || {
+        // Declared FIRST so `_wake_on_drop` drops LAST (after `tx` sends or disconnects on panic),
+        // guaranteeing the owner never wakes before the channel reflects terminal state.
+        let _wake_on_drop = crate::HostedWakeOnDrop(wake);
+        let tx = tx;
         let result = vfs_context.run(|| {
             solidcraft_engine::doc::progress::watch(watching.clone(), || {
                 let prepared = compute()?;
@@ -1337,9 +1343,7 @@ fn start_applying(
             })
         });
         let _ = tx.send(result);
-        if let Some(wake) = wake {
-            wake();
-        }
+        drop(tx);
     });
     let (worker_handle, ready) = match worker {
         Err(error) => (None, Some(Err(format!("could not start feature computation: {error}")))),
@@ -1349,7 +1353,9 @@ fn start_applying(
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(Err("feature computation ended without a result".into())),
             };
-            (Some(handle), ready)
+            // Track completed worker handles only in hosted mode; desktop preserves detach behavior
+            // so completed handles never accumulate across the lifetime of the desktop window.
+            (track_worker.then_some(handle), ready)
         }
     };
     Applying { done: rx, ready, seen: false, started, cmds, progress, quality, worker: worker_handle, cancel_on_drop }
@@ -1357,9 +1363,16 @@ fn start_applying(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn warm_applying(app: &SolveApp, prepared: solidcraft_engine::ComputedCommands, cmds: Vec<(String, Value)>, started: f64) -> Option<Applying> {
-    Some(start_applying(cmds, display_quality(app), started, std::time::Duration::ZERO, app.hosted_wake.clone(), !app.hosted_mode, move || {
-        Ok(prepared)
-    }))
+    Some(start_applying(
+        cmds,
+        display_quality(app),
+        started,
+        std::time::Duration::ZERO,
+        app.hosted_wake.clone(),
+        !app.hosted_mode,
+        app.hosted_mode,
+        move || Ok(prepared),
+    ))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -7907,7 +7920,8 @@ pub(crate) fn step_dialog_lifecycle(app: &mut SolveApp, mut d: Dialog, input: Di
         let started = app.applying.as_ref().map_or_else(crate::now_ms, |job| job.started);
         let finished_job = app.applying.take();
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(mut job) = finished_job
+        if app.hosted_mode
+            && let Some(mut job) = finished_job
             && let Some(handle) = job.take_worker()
         {
             app.finished_workers.push(handle);
@@ -17583,5 +17597,112 @@ mod fillet_chain_pick_tests {
         h.app.run("edit.redo", json!({})).unwrap();
         h.frames(2);
         h.step(&json!({"expect": {"bodies": 1, "volume": 2000.0, "features": 1, "errors": 0}})).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn desktop_repeated_off_thread_apply_and_feature_edit_do_not_accumulate_worker_handles() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        assert!(!h.app.hosted_mode, "Harness must run in desktop mode");
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.run("document.units", json!({"units": "mm"})).unwrap();
+
+        // 1. Complete repeated desktop off-thread Apply operations (create + 3 edits) and verify
+        //    during continued operation (while `h.app` remains alive) that finished worker handles
+        //    never accumulate.
+        h.step(&json!({"start": "solid.box"})).unwrap();
+        h.frames(2);
+        {
+            let d = h.app.dialog.as_mut().expect("Box dialog must open");
+            let Kind::Primitive { cmd: "solid.box", fields, .. } = &mut d.kind else {
+                panic!("expected Box dialog");
+            };
+            for (k, v) in fields.iter_mut() {
+                match *k {
+                    "length" => *v = "20".into(),
+                    "width" => *v = "10".into(),
+                    "height" => *v = "5".into(),
+                    _ => {}
+                }
+            }
+        }
+        h.step(&json!({"key": "Enter"})).unwrap();
+        let mut settled = false;
+        for _ in 0..80 {
+            h.frames(1);
+            if h.app.applying.is_none() && h.app.dialog.is_none() {
+                settled = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(settled, "desktop off-thread Box create did not settle");
+        assert!(h.app.finished_workers.is_empty(), "desktop must not accumulate finished apply handles");
+        assert_eq!(h.app.tracked_worker_count(), 0);
+        h.step(&json!({"expect": {"bodies": 1, "volume": 1000.0, "features": 1, "errors": 0}})).unwrap();
+
+        let box_id = h.app.session.doc.features[0].id;
+        for (height, expected_vol) in [("6", 1200.0), ("8", 1600.0), ("10", 2000.0)] {
+            h.app.edit_feature(box_id);
+            h.frames(2);
+            {
+                let d = h.app.dialog.as_mut().expect("Box edit dialog must open");
+                let Kind::Primitive { cmd: "solid.box", fields, .. } = &mut d.kind else {
+                    panic!("expected Box edit dialog");
+                };
+                for (k, v) in fields.iter_mut() {
+                    if *k == "height" {
+                        *v = height.into();
+                    }
+                }
+            }
+            h.step(&json!({"key": "Enter"})).unwrap();
+            let mut edit_settled = false;
+            for _ in 0..80 {
+                h.frames(1);
+                if h.app.applying.is_none() && h.app.dialog.is_none() {
+                    edit_settled = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(edit_settled, "desktop off-thread Box edit height={height} did not settle");
+            assert!(h.app.finished_workers.is_empty(), "desktop accumulated worker handles after height={height}");
+            assert_eq!(h.app.tracked_worker_count(), 0);
+            h.step(&json!({"expect": {"bodies": 1, "volume": expected_vol, "features": 1, "errors": 0}})).unwrap();
+        }
+
+        // 2. Complete repeated desktop off-thread `prepare_feature_edit` -> `poll_feature_edit`
+        //    cycles (triggered deterministically by editing a sketch before the Box so the marker
+        //    is rolled back, then calling `edit_feature(box_id)`) and verify zero worker-handle
+        //    retention after every cycle while `h.app` stays alive.
+        let sketch_id = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 5]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let second_box_id =
+            h.app.run("solid.box", json!({"length": "10 mm", "width": "10 mm", "height": "10 mm"})).unwrap()["feature"].as_u64().unwrap();
+
+        for cycle in 0..3 {
+            h.app.run("sketch.edit", json!({"sketch": sketch_id})).unwrap();
+            assert!(h.app.session.doc.marker.is_some(), "editing earlier sketch must roll timeline marker");
+            h.app.edit_feature(second_box_id);
+            assert!(h.app.pending_feature_edit.is_some(), "cycle {cycle}: must launch off-thread feature_edit worker");
+            let mut edit_opened = false;
+            for _ in 0..100 {
+                h.frames(1);
+                if h.app.pending_feature_edit.is_none() && h.app.dialog.is_some() {
+                    edit_opened = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(edit_opened, "desktop feature_edit worker did not settle in cycle {cycle}");
+            assert!(h.app.finished_workers.is_empty(), "desktop accumulated feature_edit worker handles in cycle {cycle}");
+            assert_eq!(h.app.tracked_worker_count(), 0);
+            h.step(&json!({"key": "Escape"})).unwrap();
+            h.frames(2);
+            assert!(h.app.dialog.is_none(), "Box dialog must close after Escape in cycle {cycle}");
+        }
     }
 }

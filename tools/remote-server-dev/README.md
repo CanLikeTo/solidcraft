@@ -210,6 +210,7 @@ docker run --rm --platform linux/amd64 \
     "$UI_TEST_BIN" \
       hosted::tests \
       desktop_box_dialog_apply_edit_cancel_and_history_preserve_analytic_results \
+      desktop_repeated_off_thread_apply_and_feature_edit_do_not_accumulate_worker_handles \
       apply_off_thread_tests::cancel_while_computing_applies_nothing \
       apply_off_thread_tests::ok_computes_off_the_window_thread_saying_so_then_applies \
       apply_off_thread_tests::ok_computing_off_the_window_thread_does_not_apply_in_the_frame_it_starts \

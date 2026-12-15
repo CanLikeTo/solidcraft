@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use solidcraft_remote_protocol::{IntentOutcome, ProofAction, ProofIntentRequest, ToolPresentation};
+use solidcraft_remote_protocol::{IntentOutcome, ProofAction, ProofIntentRequest, RefusalCode, ToolPresentation};
 use solidcraft_ui_egui::hosted::field_node_id;
 use solidcraft_ui_intent::{
     Act, Action, ActionRef, ActionSetPurpose, Availability, Effect, Hints, InstanceEpoch, Intent, Module, ModuleId, Node, NodeId, NodeKind, Outcome,
@@ -845,6 +845,383 @@ fn graceful_shutdown_settles_active_apply_and_timeout_preserves_lock_without_can
     }
 }
 
+#[test]
+fn concurrent_shutdown_supervisor_never_steals_command_or_worker_wakeups() {
+    let (guard_lock, ws_dir) = shared_process_workspace();
+    let _serial = guard_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut cfg = RuntimeConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), ws_dir.clone());
+    cfg.apply_off_thread = Some(Duration::ZERO);
+    let runtime = HostedRuntime::start(cfg).expect("start hosted runtime");
+    let handle = runtime.handle();
+
+    let parked_supervisors = Arc::new(AtomicUsize::new(0));
+    let exited_supervisors = Arc::new(AtomicUsize::new(0));
+
+    // Park two concurrent threads inside `runtime.wait_for_shutdown_request()` (matching the CLI
+    // supervisor wait path) while repeatedly submitting commands and running asynchronous Apply
+    // completions with an idle gap before worker completion.
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            let rt_ref = &runtime;
+            let parked = Arc::clone(&parked_supervisors);
+            let exited = Arc::clone(&exited_supervisors);
+            scope.spawn(move || {
+                parked.fetch_add(1, Ordering::SeqCst);
+                rt_ref.wait_for_shutdown_request();
+                exited.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        assert!(wait_until(Duration::from_secs(2), || parked_supervisors.load(Ordering::SeqCst) == 2));
+        std::thread::sleep(Duration::from_millis(30));
+
+        // 1. Repeated synchronous command round trips while supervisors are waiting.
+        for _ in 0..15 {
+            let opened = handle
+                .submit_action(ProofIntentRequest { snapshot_id: None, action: ProofAction::OpenTool { command: "solid.box".into() } })
+                .expect("OpenTool must not stall with waiting shutdown supervisors");
+            let ToolPresentation::Supported { described, .. } = opened.snapshot.tool else {
+                panic!("expected Supported Box");
+            };
+            let ep = described.instance;
+            let set_h = handle
+                .submit_action(ProofIntentRequest {
+                    snapshot_id: None,
+                    action: ProofAction::UiIntent {
+                        intent: Intent {
+                            node: field_node_id(&[], "height").unwrap(),
+                            instance: ep.clone(),
+                            act: Act::Set(ValueData::Expression("12".into())),
+                            phase: Phase::Commit,
+                        },
+                    },
+                })
+                .expect("Set field must not stall");
+            assert_eq!(set_h.outcome, IntentOutcome::Updated);
+            let cancel = handle
+                .submit_action(ProofIntentRequest {
+                    snapshot_id: None,
+                    action: ProofAction::UiIntent {
+                        intent: Intent {
+                            node: NodeId::new("tool_panel/actions/cancel").unwrap(),
+                            instance: ep,
+                            act: Act::Activate,
+                            phase: Phase::Commit,
+                        },
+                    },
+                })
+                .expect("Cancel must not stall");
+            assert_eq!(cancel.outcome, IntentOutcome::Cancelled);
+        }
+
+        // 2. Repeated asynchronous off-thread Apply completions where the owner thread goes idle
+        //    before the worker completes and notifies the owner — must settle autonomously without
+        //    manual ticks or extra traffic.
+        handle
+            .submit_owner_probe("install_delay_hook", |controller, _| {
+                controller.set_apply_hook(Some(Arc::new(|| {
+                    std::thread::sleep(Duration::from_millis(25));
+                })));
+            })
+            .unwrap();
+
+        let opened =
+            handle.submit_action(ProofIntentRequest { snapshot_id: None, action: ProofAction::OpenTool { command: "solid.box".into() } }).unwrap();
+        let ToolPresentation::Supported { described, .. } = opened.snapshot.tool else {
+            panic!("expected Box");
+        };
+        let ep = described.instance;
+        for (field, expr) in [("length", "20"), ("width", "10"), ("height", "5")] {
+            handle
+                .submit_action(ProofIntentRequest {
+                    snapshot_id: None,
+                    action: ProofAction::UiIntent {
+                        intent: Intent {
+                            node: field_node_id(&[], field).unwrap(),
+                            instance: ep.clone(),
+                            act: Act::Set(ValueData::Expression(expr.into())),
+                            phase: Phase::Commit,
+                        },
+                    },
+                })
+                .unwrap();
+        }
+        let pending = handle
+            .submit_action(ProofIntentRequest {
+                snapshot_id: None,
+                action: ProofAction::UiIntent {
+                    intent: Intent { node: NodeId::new("tool_panel/actions/ok").unwrap(), instance: ep, act: Act::Activate, phase: Phase::Commit },
+                },
+            })
+            .unwrap();
+        assert_eq!(pending.outcome, IntentOutcome::Pending);
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                let st = handle.status();
+                st.active_operation.is_none() && st.last_completed.body_count == 1 && (st.last_completed.total_volume_mm3 - 1000.0).abs() < 1e-3
+            }),
+            "async Apply create must settle autonomously with concurrent shutdown supervisors; status={:?}",
+            handle.status()
+        );
+
+        for (height, expected_vol) in [("10", 2000.0), ("5", 1000.0)] {
+            let edit = handle.submit_action(ProofIntentRequest { snapshot_id: None, action: ProofAction::EditFeature { feature_id: 1 } }).unwrap();
+            let ToolPresentation::Supported { described: ed, .. } = edit.snapshot.tool else {
+                panic!("expected Box edit");
+            };
+            let ep = ed.instance;
+            handle
+                .submit_action(ProofIntentRequest {
+                    snapshot_id: None,
+                    action: ProofAction::UiIntent {
+                        intent: Intent {
+                            node: field_node_id(&[], "height").unwrap(),
+                            instance: ep.clone(),
+                            act: Act::Set(ValueData::Expression(height.into())),
+                            phase: Phase::Commit,
+                        },
+                    },
+                })
+                .unwrap();
+            let pending = handle
+                .submit_action(ProofIntentRequest {
+                    snapshot_id: None,
+                    action: ProofAction::UiIntent {
+                        intent: Intent {
+                            node: NodeId::new("tool_panel/actions/ok").unwrap(),
+                            instance: ep,
+                            act: Act::Activate,
+                            phase: Phase::Commit,
+                        },
+                    },
+                })
+                .unwrap();
+            assert_eq!(pending.outcome, IntentOutcome::Pending);
+            assert!(
+                wait_until(Duration::from_secs(5), || {
+                    let st = handle.status();
+                    st.active_operation.is_none() && (st.last_completed.total_volume_mm3 - expected_vol).abs() < 1e-3
+                }),
+                "async Apply edit height={height} must settle autonomously with concurrent supervisors; status={:?}",
+                handle.status()
+            );
+        }
+
+        assert_eq!(exited_supervisors.load(Ordering::SeqCst), 0, "supervisors must stay parked until shutdown is requested");
+        handle.request_shutdown();
+        assert!(
+            wait_until(Duration::from_secs(2), || exited_supervisors.load(Ordering::SeqCst) == 2),
+            "request_shutdown must wake all waiting supervisors"
+        );
+    });
+
+    let report = runtime.shutdown(Duration::from_secs(5)).expect("clean shutdown after supervisor wakeup");
+    assert_eq!(report.final_status.phase, LifecyclePhase::Stopped);
+    assert_eq!(report.final_status.active_worker_count, 0);
+}
+
+#[test]
+fn hosted_handle_submit_ui_intent_refuses_search_and_catalog_preserving_state() {
+    let (guard_lock, ws_dir) = shared_process_workspace();
+    let _serial = guard_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let runtime =
+        HostedRuntime::start(RuntimeConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), ws_dir.clone())).expect("start hosted runtime");
+    let handle = runtime.handle();
+
+    // Commit a 20x10x5 Box (1000 mm^3), then open a live Box draft so active tool/epoch state exists.
+    let opened =
+        handle.submit_action(ProofIntentRequest { snapshot_id: None, action: ProofAction::OpenTool { command: "solid.box".into() } }).unwrap();
+    let ToolPresentation::Supported { described, .. } = opened.snapshot.tool else {
+        panic!("expected Supported Box");
+    };
+    let ep1 = described.instance;
+    for (field, expr) in [("length", "20"), ("width", "10"), ("height", "5")] {
+        handle
+            .submit_action(ProofIntentRequest {
+                snapshot_id: None,
+                action: ProofAction::UiIntent {
+                    intent: Intent {
+                        node: field_node_id(&[], field).unwrap(),
+                        instance: ep1.clone(),
+                        act: Act::Set(ValueData::Expression(expr.into())),
+                        phase: Phase::Commit,
+                    },
+                },
+            })
+            .unwrap();
+    }
+    let _ = handle
+        .submit_action(ProofIntentRequest {
+            snapshot_id: None,
+            action: ProofAction::UiIntent {
+                intent: Intent { node: NodeId::new("tool_panel/actions/ok").unwrap(), instance: ep1, act: Act::Activate, phase: Phase::Commit },
+            },
+        })
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        let st = handle.status();
+        st.active_operation.is_none() && st.last_completed.body_count == 1
+    }));
+
+    let draft_open =
+        handle.submit_action(ProofIntentRequest { snapshot_id: None, action: ProofAction::OpenTool { command: "solid.box".into() } }).unwrap();
+    let ToolPresentation::Supported { described: draft_desc, .. } = draft_open.snapshot.tool else {
+        panic!("expected Box draft");
+    };
+    let draft_epoch = draft_desc.instance;
+    let before = handle.status();
+
+    // Attempt the F2 typed search reproduction (`file.new {}`) and catalog activation via the
+    // production `HostedHandle::submit_ui_intent` entry point.
+    let refused_intents = [
+        Intent {
+            node: NodeId::new("search/query").unwrap(),
+            instance: InstanceEpoch { module: "search".into(), instance: 0 },
+            act: Act::Set(ValueData::Search("file.new {}".into())),
+            phase: Phase::Commit,
+        },
+        Intent {
+            node: NodeId::new("search/results/typed:file.new:6136038e52f340ad1b4d1539107e4f1b3d08c816fe0fe987dbf92c5ab211f7d2/run").unwrap(),
+            instance: InstanceEpoch { module: "search".into(), instance: 0 },
+            act: Act::Activate,
+            phase: Phase::Commit,
+        },
+        Intent {
+            node: NodeId::new("catalog/tabs/model/file/file_new").unwrap(),
+            instance: InstanceEpoch { module: "catalog".into(), instance: 0 },
+            act: Act::Activate,
+            phase: Phase::Commit,
+        },
+        Intent {
+            node: NodeId::new("catalog/tabs/model/create/solid_hole").unwrap(),
+            instance: InstanceEpoch { module: "catalog".into(), instance: 0 },
+            act: Act::Activate,
+            phase: Phase::Commit,
+        },
+    ];
+    for intent in refused_intents {
+        let res = handle.submit_ui_intent(intent).expect("admission succeeds");
+        assert!(res.is_err(), "unsupported desktop module intent must be refused");
+    }
+
+    let after = handle.status();
+    assert_eq!(after.last_completed.document_id, before.last_completed.document_id);
+    assert_eq!(after.last_completed.document_revision, before.last_completed.document_revision);
+    assert_eq!(after.last_completed.body_count, 1);
+    assert!((after.last_completed.total_volume_mm3 - 1000.0).abs() < 1e-3);
+    assert_eq!(after.last_completed.can_undo, before.last_completed.can_undo);
+    assert_eq!(after.last_completed.can_redo, before.last_completed.can_redo);
+    assert_eq!(after.last_completed.active_tool_epoch, Some(draft_epoch.instance));
+
+    let report = runtime.shutdown(Duration::from_secs(5)).expect("clean shutdown");
+    assert!(report.discarded_idle_draft);
+}
+
+#[test]
+fn worker_panic_after_owner_idle_publishes_failure_reaps_worker_and_allows_clean_shutdown() {
+    let (guard_lock, ws_dir) = shared_process_workspace();
+    let _serial = guard_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut cfg = RuntimeConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), ws_dir.clone());
+    cfg.apply_off_thread = Some(Duration::ZERO);
+    let runtime = HostedRuntime::start(cfg).expect("start hosted runtime");
+    let handle = runtime.handle();
+
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (panic_go_tx, panic_go_rx) = mpsc::channel::<()>();
+    let entered_tx = Arc::new(Mutex::new(entered_tx));
+    let panic_go_rx = Arc::new(Mutex::new(panic_go_rx));
+    let hook_in = Arc::clone(&entered_tx);
+    let hook_go = Arc::clone(&panic_go_rx);
+    handle
+        .submit_owner_probe("install_panic_hook", move |controller, _| {
+            controller.set_apply_hook(Some(Arc::new(move || {
+                if let Ok(tx) = hook_in.lock() {
+                    let _ = tx.send(());
+                }
+                if let Ok(rx) = hook_go.lock() {
+                    let _ = rx.recv();
+                }
+                panic!("controlled apply worker panic for F4 regression");
+            })));
+        })
+        .unwrap();
+
+    let opened =
+        handle.submit_action(ProofIntentRequest { snapshot_id: None, action: ProofAction::OpenTool { command: "solid.box".into() } }).unwrap();
+    let ToolPresentation::Supported { described, .. } = opened.snapshot.tool else {
+        panic!("expected Box");
+    };
+    let ep = described.instance;
+    let ok = handle
+        .submit_action(ProofIntentRequest {
+            snapshot_id: None,
+            action: ProofAction::UiIntent {
+                intent: Intent {
+                    node: NodeId::new("tool_panel/actions/ok").unwrap(),
+                    instance: ep.clone(),
+                    act: Act::Activate,
+                    phase: Phase::Commit,
+                },
+            },
+        })
+        .unwrap();
+    assert_eq!(ok.outcome, IntentOutcome::Pending);
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("worker entered panic hook");
+
+    // Wait until the owner has published `BackgroundComputing`, consumed the initial `seen=false`
+    // poll, and gone idle with no timers before triggering the worker panic.
+    assert!(wait_until(Duration::from_secs(2), || {
+        let st = handle.status();
+        matches!(st.active_operation, Some(ref op) if op.phase == ActiveOperationPhase::BackgroundComputing) && st.pending_timer_count == 0
+    }));
+    std::thread::sleep(Duration::from_millis(50));
+
+    // Trigger worker panic and DO NOT send any Tick, HTTP poll, or command.
+    panic_go_tx.send(()).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let st = handle.status();
+            st.active_operation.is_none() && st.active_worker_count == 0
+        }),
+        "panicked worker must autonomously publish failure, reap worker, and release admission; status={:?}",
+        handle.status()
+    );
+
+    let failed = handle.status();
+    assert!(
+        matches!(
+            failed.last_completed.last_outcome,
+            Some(IntentOutcome::Refused { code: RefusalCode::ApplyRefused, ref message }) if message.contains("ended without a result")
+        ),
+        "expected truthful ApplyRefused failure after worker panic; status={failed:?}"
+    );
+    assert!(failed.worker_completions_processed >= 1);
+    assert_eq!(failed.last_completed.body_count, 0);
+
+    // Admission must be open again (Cancel on the still-open Box succeeds, not Busy).
+    let cancelled = handle
+        .submit_action(ProofIntentRequest {
+            snapshot_id: None,
+            action: ProofAction::UiIntent {
+                intent: Intent { node: NodeId::new("tool_panel/actions/cancel").unwrap(), instance: ep, act: Act::Activate, phase: Phase::Commit },
+            },
+        })
+        .expect("admission must be released after worker panic");
+    assert_eq!(cancelled.outcome, IntentOutcome::Cancelled);
+
+    let report = runtime.shutdown(Duration::from_secs(5)).expect("clean shutdown after worker panic");
+    assert_eq!(report.final_status.phase, LifecyclePhase::Stopped);
+    assert_eq!(report.final_status.active_worker_count, 0);
+    #[cfg(target_os = "linux")]
+    assert!(
+        wait_until(Duration::from_secs(2), || lingering_serve_threads().is_empty()),
+        "lingering serve/worker threads after worker panic shutdown: {:?}",
+        lingering_serve_threads()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 4. Child-process tests for Unix signal shutdown, timeout exit=1, and
 //    second-signal immediate termination (so test process never retains
@@ -930,6 +1307,71 @@ fn signal_child_helper() {
         }
         println!("CHILD_REPEAT_OK baseline={:?}", baseline_after_warmup);
         let _ = std::io::stdout().flush();
+        return;
+    }
+
+    if mode == "drop-timeout" {
+        // Isolated child verifying F3: dropping `ShutdownTimedOut` while an Apply worker remains
+        // blocked MUST keep the workspace exclusively locked until the worker and owner actually
+        // terminate.
+        let mut cfg = RuntimeConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), ws);
+        cfg.apply_off_thread = Some(Duration::ZERO);
+        let runtime = HostedRuntime::start(cfg).expect("child runtime start");
+        let handle = runtime.handle();
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(entered_tx));
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        handle
+            .submit_owner_probe("block_drop_timeout", move |controller, _| {
+                controller.set_apply_hook(Some(Arc::new(move || {
+                    if let Ok(tx) = entered_tx.lock() {
+                        let _ = tx.send(());
+                    }
+                    if let Ok(rx) = release_rx.lock() {
+                        let _ = rx.recv();
+                    }
+                })));
+            })
+            .unwrap();
+
+        let opened =
+            handle.submit_action(ProofIntentRequest { snapshot_id: None, action: ProofAction::OpenTool { command: "solid.box".into() } }).unwrap();
+        let ToolPresentation::Supported { described, .. } = opened.snapshot.tool else {
+            panic!("expected Box");
+        };
+        let ep = described.instance;
+        let _ = handle
+            .submit_action(ProofIntentRequest {
+                snapshot_id: None,
+                action: ProofAction::UiIntent {
+                    intent: Intent { node: NodeId::new("tool_panel/actions/ok").unwrap(), instance: ep, act: Act::Activate, phase: Phase::Commit },
+                },
+            })
+            .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("worker entered block");
+
+        let timed_out = runtime.shutdown(Duration::from_millis(80)).expect_err("must time out while worker blocked");
+        // Explicitly DROP `ShutdownTimedOut` (and its `HostedRuntime`) while worker stays blocked!
+        drop(timed_out);
+        println!("CHILD_DROPPED_TIMED_OUT");
+        let _ = std::io::stdout().flush();
+
+        let mut stdin = BufReader::new(std::io::stdin());
+        let mut cmd = String::new();
+        let _ = stdin.read_line(&mut cmd);
+        release_tx.send(()).unwrap();
+        assert!(
+            wait_until(Duration::from_secs(5), || handle.status().phase == LifecyclePhase::Stopped),
+            "owner must settle once worker unblocks; status={:?}",
+            handle.status()
+        );
+        println!("CHILD_WORK_SETTLED");
+        let _ = std::io::stdout().flush();
+
+        cmd.clear();
+        let _ = stdin.read_line(&mut cmd);
         return;
     }
 
@@ -1128,6 +1570,69 @@ fn child_process_repeated_startup_shutdown_keeps_threads_bounded() {
 
     let reacquired = HostedWorkspace::acquire(&ws).expect("workspace lock released after repeated cycles");
     drop(reacquired);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn child_process_dropping_timed_out_runtime_keeps_workspace_locked_until_work_ends() {
+    use std::io::Write as _;
+
+    let base = temp_dir("child-drop-timeout");
+    let ws = base.join("ws");
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "serve::tests::signal_child_helper", "--test-threads=1", "--nocapture"])
+        .env(CHILD_MODE_ENV, "drop-timeout")
+        .env(CHILD_WS_ENV, &ws)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut saw_dropped = false;
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if line.contains("CHILD_DROPPED_TIMED_OUT") {
+            saw_dropped = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(saw_dropped, "child did not drop ShutdownTimedOut");
+
+    // Cross-process contention MUST persist even though the child dropped `ShutdownTimedOut`!
+    match HostedWorkspace::acquire(&ws) {
+        Err(WorkspaceError::AlreadyLocked { .. }) => {}
+        other => panic!("workspace lock must remain held after dropping ShutdownTimedOut while worker runs; got {:?}", other.err()),
+    }
+
+    // Release the blocked worker in the child and verify the lock becomes available as soon as
+    // the original work and owner actually terminate (even while the child process stays alive).
+    writeln!(stdin, "RELEASE").unwrap();
+    stdin.flush().unwrap();
+
+    let mut saw_settled = false;
+    line.clear();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if line.contains("CHILD_WORK_SETTLED") {
+            saw_settled = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(saw_settled, "child owner did not settle after worker release");
+
+    let reacquired = HostedWorkspace::acquire(&ws).expect("lock must release once live work and owner actually terminate");
+    drop(reacquired);
+
+    writeln!(stdin, "EXIT").unwrap();
+    let _ = stdin.flush();
+    assert!(child.wait().unwrap().success(), "drop-timeout child should exit cleanly");
     let _ = fs::remove_dir_all(&base);
 }
 

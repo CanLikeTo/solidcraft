@@ -1004,6 +1004,10 @@ pub struct HostedController {
     active_epoch: Option<u64>,
     retired_epochs: BTreeSet<u64>,
     field_revisions: BTreeMap<NodeId, (ValueData, u64)>,
+    /// Explicit allowlist of `ui-intent` modules permitted to receive intents through the hosted
+    /// module-intent route. Empty in M1/T03 production (no unrestricted desktop `search`/`catalog`
+    /// dispatch); expanded only when a module passes hosted capability review or in test probes.
+    allowed_ui_modules: BTreeSet<ModuleId>,
 }
 
 impl HostedController {
@@ -1032,6 +1036,7 @@ impl HostedController {
             active_epoch: None,
             retired_epochs: BTreeSet::new(),
             field_revisions: BTreeMap::new(),
+            allowed_ui_modules: BTreeSet::new(),
         };
         let _ = controller.app.run("document.units", json!({ "units": "mm" }));
         controller.initial_revision = controller.app.session.revision;
@@ -1211,8 +1216,21 @@ impl HostedController {
         step
     }
 
-    /// Post a `ui-intent` into `ui_runtime` and return the resulting headless effects.
+    /// Post a `ui-intent` into `ui_runtime` after enforcing the hosted module capability allowlist
+    /// and verifying that the target node belongs to that same module.
+    ///
+    /// Unsupported desktop modules (such as `search` or `catalog`) are refused *before* touching
+    /// `ui_runtime`, document state, history, active tool drafts, or epochs.
     pub fn post_ui_runtime_intent(&mut self, intent: Intent) -> Result<Vec<HostedUiEffect>, String> {
+        let module_id = ModuleId::new(intent.instance.module.clone())
+            .map_err(|_| format!("unsupported hosted ui module `{}`: invalid module identifier", intent.instance.module))?;
+        if !self.allowed_ui_modules.contains(&module_id) {
+            return Err(format!("unsupported hosted ui module `{}`: outside accepted hosted capability surface", module_id.as_str()));
+        }
+        let node_module = intent.node.as_str().split('/').next().unwrap_or("");
+        if node_module != module_id.as_str() {
+            return Err(format!("unsupported hosted ui intent node `{}`: does not belong to allowed module `{}`", intent.node, module_id.as_str()));
+        }
         self.app.ui_runtime.post().post(intent).map_err(|e| format!("{e:?}"))?;
         Ok(self.step_ui_runtime())
     }
@@ -1229,9 +1247,11 @@ impl HostedController {
         self.app.applying.as_ref().map(|job| std::sync::Arc::clone(&job.progress))
     }
 
-    /// Tests: register a `ui-intent::Module<SolveApp>` on the hosted controller's `ui_runtime`.
+    /// Tests: register a `ui-intent::Module<SolveApp>` on the hosted controller's `ui_runtime` and
+    /// allowlist it for `post_ui_runtime_intent`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn register_ui_module(&mut self, module: Box<dyn solidcraft_ui_intent::Module<SolveApp>>) {
+        self.allowed_ui_modules.insert(module.id().clone());
         self.app.ui_runtime.register(module);
     }
 
@@ -1546,6 +1566,12 @@ impl HostedController {
     }
 
     fn sync_scene_cache(&mut self) {
+        if self.app.pending_feature_edit.is_some() {
+            // Keep the last coherent scene while off-thread feature-edit preparation runs so
+            // `snapshot()` neither synchronously evaluates the stale model on the owner thread nor
+            // mutates `self.app.session` out from under `PendingFeatureEdit::source`.
+            return;
+        }
         let editing_pinned = self.app.dialog.as_ref().is_some_and(|d| d.editing.is_some()) && self.app.editing_state.is_some();
         let (revision, feature_count) = {
             let session = self.committed_session();
@@ -1565,8 +1591,9 @@ impl HostedController {
             let world = state.original.world_state().ok();
             (inspect, world)
         } else {
-            let inspect = self.app.session.execute("document.inspect", &json!({ "measure": true })).ok();
-            let world = self.app.session.world_state().ok();
+            let mut copy = self.app.session.scratch();
+            let inspect = copy.execute("document.inspect", &json!({ "measure": true })).ok();
+            let world = copy.world_state().ok();
             (inspect, world)
         };
 
@@ -2293,36 +2320,208 @@ mod tests {
         let mut controller = HostedController::new(
             Session::default(),
             HostedConfig {
-                apply_off_thread: None,
+                apply_off_thread: Some(Duration::ZERO),
                 import_cache_dir: None,
                 wake: Some(Arc::new(move || {
                     woke_flag.store(true, Ordering::SeqCst);
                 })),
             },
         );
-        // Create a Box and then start an active sketch so `edit_feature` enters the asynchronous
-        // `prepare_feature_edit` worker path (`session.needs_sketch_finish_evaluation()`).
+        // Create an earlier sketch, finish it, create a Box after it, then reopen the earlier
+        // sketch (`sketch.edit` rolls the timeline marker) so `edit_feature(box_id)` deterministically
+        // launches the asynchronous `prepare_feature_edit` worker thread.
+        let sketch_id = controller.app_mut().run("sketch.create", json!({ "plane": "XY" })).unwrap()["sketch"].as_u64().unwrap();
+        controller.app_mut().run("sketch.rectangle.two_point", json!({ "p0": [0, 0], "p1": [5, 5] })).unwrap();
+        controller.app_mut().run("sketch.finish", json!({})).unwrap();
         let box_id = controller.app_mut().run("solid.box", json!({ "length": "20 mm", "width": "10 mm", "height": "5 mm" })).unwrap()["feature"]
             .as_u64()
             .unwrap();
-        controller.app_mut().run("sketch.create", json!({ "plane": "XY" })).unwrap();
-        controller.app_mut().run("sketch.rectangle.two_point", json!({ "p0": [0, 0], "p1": [5, 5] })).unwrap();
+        controller.app_mut().run("sketch.edit", json!({ "sketch": sketch_id })).unwrap();
 
         let reply = controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::EditFeature { feature_id: box_id } });
-        if reply.outcome == IntentOutcome::Pending {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while !woke.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert!(woke.load(Ordering::SeqCst), "feature_edit worker must invoke hosted wake callback");
-            let step = controller.poll_background_work();
-            assert!(!step.still_busy);
-            assert_eq!(step.reaped_workers, 1);
-            assert_eq!(controller.active_worker_count(), 0);
+        assert_eq!(reply.outcome, IntentOutcome::Pending, "editing feature after rolled sketch must enter pending_feature_edit worker");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !woke.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(woke.load(Ordering::SeqCst), "feature_edit worker must invoke hosted wake callback");
+        let step = controller.poll_background_work();
+        assert!(!step.still_busy);
+        assert_eq!(step.reaped_workers, 1);
+        assert_eq!(controller.active_worker_count(), 0);
         let snap = controller.snapshot();
-        assert!(matches!(snap.tool, ToolPresentation::Supported { ref command, .. } if command == "solid.box"));
+        assert!(
+            matches!(snap.tool, ToolPresentation::Supported { ref command, .. } if command == "solid.box"),
+            "expected Supported Box dialog after pending_feature_edit settled; step={step:?}, snap.tool={:?}, snap.error={:?}",
+            snap.tool,
+            snap.error
+        );
         assert!(controller.discard_idle_draft_for_shutdown(), "idle draft discards cleanly on shutdown");
         assert!(!controller.has_open_tool());
+    }
+
+    #[test]
+    fn module_intent_route_refuses_typed_search_and_catalog_activation_preserving_state() {
+        fn collect_action_ids(node: &Node, out: &mut Vec<NodeId>) {
+            if matches!(node.kind, NodeKind::Action(_)) {
+                out.push(node.id.clone());
+            }
+            match &node.kind {
+                NodeKind::Group { children, .. }
+                | NodeKind::FocusScope { children }
+                | NodeKind::Modal { children, .. }
+                | NodeKind::ActionSet { children, .. }
+                | NodeKind::Menu { children, .. } => {
+                    for child in children {
+                        collect_action_ids(child, out);
+                    }
+                }
+                NodeKind::Feed { entries } => {
+                    for entry in entries {
+                        collect_action_ids(entry, out);
+                    }
+                }
+                NodeKind::Notice { actions, .. } => {
+                    for action in actions {
+                        collect_action_ids(action, out);
+                    }
+                }
+                NodeKind::Collection(collection) => {
+                    for action in &collection.selection_actions {
+                        collect_action_ids(action, out);
+                    }
+                    for row in &collection.window.rows {
+                        for action in &row.actions {
+                            collect_action_ids(action, out);
+                        }
+                    }
+                }
+                NodeKind::Canvas { fallback, .. } => collect_action_ids(fallback, out),
+                _ => {}
+            }
+        }
+
+        let mut controller = HostedController::new(Session::default(), HostedConfig::default());
+
+        // Commit a 20x10x5 Box (1000 mm^3), then open a second Box draft with height="7" so we
+        // verify zero mutation to document, revision, history, open tool draft, or tool epoch.
+        let opened =
+            controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::OpenTool { command: "solid.box".into() } });
+        let ToolPresentation::Supported { described, .. } = opened.snapshot.tool else {
+            panic!("expected Supported Box");
+        };
+        let ep1 = described.instance;
+        assert_eq!(set_expr(&mut controller, ep1.clone(), "length", "20").outcome, IntentOutcome::Updated);
+        assert_eq!(set_expr(&mut controller, ep1.clone(), "width", "10").outcome, IntentOutcome::Updated);
+        assert_eq!(set_expr(&mut controller, ep1.clone(), "height", "5").outcome, IntentOutcome::Updated);
+        assert_eq!(activate(&mut controller, ep1, OK_NODE_PATH).outcome, IntentOutcome::Applied);
+
+        let draft =
+            controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::OpenTool { command: "solid.box".into() } });
+        let ToolPresentation::Supported { described: draft_desc, .. } = draft.snapshot.tool else {
+            panic!("expected second Box draft");
+        };
+        let draft_epoch = draft_desc.instance;
+        assert_eq!(set_expr(&mut controller, draft_epoch.clone(), "height", "7").outcome, IntentOutcome::Updated);
+
+        // Layer 1: hosted constructor does not register unrestricted desktop search/catalog modules.
+        assert!(controller.module_instance(&ModuleId::new("search").unwrap()).is_none());
+        assert!(controller.module_instance(&ModuleId::new("catalog").unwrap()).is_none());
+
+        // Discover real activatable `search` (typed `file.new {}`) and `catalog` nodes from the
+        // desktop module runtime so the test targets genuine desktop execution paths.
+        let mut scratch_desktop = SolveApp::new(Session::default(), crate::Services::default());
+        scratch_desktop.ui.palette_open = true;
+        scratch_desktop.sbox.set_query("file.new {}".into());
+        let desktop_frame = crate::modules::runtime().describe_all(&scratch_desktop);
+        let mut typed_search_node: Option<NodeId> = None;
+        let mut catalog_action_nodes: Vec<NodeId> = Vec::new();
+        for m in &desktop_frame.modules {
+            let mut ids = Vec::new();
+            collect_action_ids(&m.root, &mut ids);
+            if m.module.as_str() == "search" {
+                typed_search_node = ids.into_iter().find(|id| id.as_str().starts_with("search/results/typed:file.new:"));
+            } else if m.module.as_str() == "catalog" {
+                catalog_action_nodes = ids;
+            }
+        }
+        let typed_search_node = typed_search_node.expect("desktop search module must describe typed file.new node");
+        assert!(!catalog_action_nodes.is_empty(), "desktop catalog module must describe activatable command nodes");
+        let catalog_probe_nodes: Vec<NodeId> = catalog_action_nodes
+            .iter()
+            .filter(|id| id.as_str().contains("file_new") || id.as_str().contains("solid_hole") || id.as_str().contains("solid_box"))
+            .cloned()
+            .chain(catalog_action_nodes.iter().take(2).cloned())
+            .take(4)
+            .collect();
+
+        let before_doc = std::sync::Arc::clone(&controller.app().session.doc);
+        let before_rev = controller.document_revision();
+        let before_undo = controller.app().session.undo.len();
+        let before_redo = controller.app().session.redo.len();
+        let before_epoch = controller.active_tool_epoch();
+
+        // Exercise both the default hosted runtime AND defense-in-depth with desktop modules loaded
+        // into `ui_runtime` directly (verifying the capability gate refuses before dispatch).
+        for with_desktop_modules in [false, true] {
+            if with_desktop_modules {
+                controller.app_mut().ui_runtime = crate::modules::runtime();
+            }
+
+            let search_query = Intent {
+                node: NodeId::new("search/query").unwrap(),
+                instance: InstanceEpoch { module: "search".into(), instance: 0 },
+                act: Act::Set(ValueData::Search("file.new {}".into())),
+                phase: Phase::Commit,
+            };
+            assert!(
+                controller.post_ui_runtime_intent(search_query).is_err(),
+                "search query must be refused (desktop_modules={with_desktop_modules})"
+            );
+
+            let search_run = Intent {
+                node: typed_search_node.clone(),
+                instance: InstanceEpoch { module: "search".into(), instance: 0 },
+                act: Act::Activate,
+                phase: Phase::Commit,
+            };
+            assert!(
+                controller.post_ui_runtime_intent(search_run).is_err(),
+                "typed search command execution must be refused (desktop_modules={with_desktop_modules})"
+            );
+
+            for cat_node in &catalog_probe_nodes {
+                let cat_intent = Intent {
+                    node: cat_node.clone(),
+                    instance: InstanceEpoch { module: "catalog".into(), instance: 0 },
+                    act: Act::Activate,
+                    phase: Phase::Commit,
+                };
+                assert!(
+                    controller.post_ui_runtime_intent(cat_intent).is_err(),
+                    "catalog activation `{cat_node}` must be refused (desktop_modules={with_desktop_modules})"
+                );
+            }
+
+            assert!(std::sync::Arc::ptr_eq(&controller.app().session.doc, &before_doc), "document must stay identical");
+            assert_eq!(controller.document_revision(), before_rev);
+            assert_eq!(controller.app().session.undo.len(), before_undo);
+            assert_eq!(controller.app().session.redo.len(), before_redo);
+            assert_eq!(controller.active_tool_epoch(), before_epoch);
+            assert!(!controller.app().ui.palette_open, "command search palette must not open");
+        }
+
+        // Open Box draft remains intact and editable after all refused module intents.
+        let snap = controller.snapshot();
+        assert_eq!(snap.body_count, 1);
+        assert!((snap.total_volume_mm3 - 1000.0).abs() < 1e-3);
+        let ToolPresentation::Supported { described: after_draft, .. } = snap.tool else {
+            panic!("active Box draft must remain open");
+        };
+        assert_eq!(after_draft.instance, draft_epoch);
+        let Some(Node { kind: NodeKind::Value(h), .. }) = find_node(&after_draft.root, "tool_panel/fields/height") else {
+            panic!("missing height field");
+        };
+        assert_eq!(h.value, ValueData::Expression("7".into()));
     }
 }

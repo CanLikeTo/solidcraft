@@ -5,6 +5,7 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use solidcraft_engine::io::vfs::PathScope;
 
@@ -80,7 +81,7 @@ pub struct HostedWorkspace {
     server_dir: PathBuf,
     import_cache_dir: PathBuf,
     path_scope: PathScope,
-    lock: WorkspaceLock,
+    lock: Arc<WorkspaceLock>,
 }
 
 impl HostedWorkspace {
@@ -160,7 +161,7 @@ impl HostedWorkspace {
         }
         let path_scope = scope.with_follow_open_design(false);
 
-        Ok(Self { root, server_dir, import_cache_dir, path_scope, lock })
+        Ok(Self { root, server_dir, import_cache_dir, path_scope, lock: Arc::new(lock) })
     }
 
     pub fn root(&self) -> &Path {
@@ -181,6 +182,13 @@ impl HostedWorkspace {
 
     pub fn path_scope(&self) -> PathScope {
         self.path_scope.clone()
+    }
+
+    /// Share ownership of the exclusive OS workspace lock with the live controller owner thread so
+    /// dropping a timed-out [`super::lifecycle::HostedRuntime`] never releases the lock while
+    /// active work or the owner thread continues running.
+    pub fn lock_arc(&self) -> Arc<WorkspaceLock> {
+        Arc::clone(&self.lock)
     }
 
     /// Whether `path` lies inside or equals the reserved internal `.solidcraft-server` metadata

@@ -17,7 +17,7 @@ use solidcraft_ui_egui::{HostedConfig, HostedWakeFn};
 use solidcraft_ui_intent::{Effect, InstanceEpoch, Intent, ModuleId};
 
 use super::signals::SignalGuard;
-use super::workspace::{HostedWorkspace, WorkspaceError};
+use super::workspace::{HostedWorkspace, WorkspaceError, WorkspaceLock};
 
 /// Default monotonic graceful shutdown grace period (10 seconds).
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
@@ -337,7 +337,12 @@ struct ControlState {
 
 struct SharedControl {
     state: Mutex<ControlState>,
+    /// Exclusively waited on by the single controller owner thread so command/worker notifications
+    /// can never be consumed by a competing shutdown supervisor waiter.
     owner_wake: Condvar,
+    /// Exclusively waited on by [`HostedRuntime::wait_for_shutdown_request`] supervisors.
+    shutdown_requested_cv: Condvar,
+    /// Notified once the owner thread finishes shutting down and exits.
     shutdown_done: Condvar,
     status: RwLock<Arc<HostedStatus>>,
 }
@@ -419,6 +424,7 @@ impl HostedHandle {
             });
         }
         self.shared.owner_wake.notify_all();
+        self.shared.shutdown_requested_cv.notify_all();
     }
 
     /// Whether shutdown has been requested.
@@ -567,14 +573,18 @@ impl HostedRuntime {
                 shutdown_report: None,
             }),
             owner_wake: Condvar::new(),
+            shutdown_requested_cv: Condvar::new(),
             shutdown_done: Condvar::new(),
             status: RwLock::new(Arc::new(initial_status)),
         });
 
-        // 6. Spawn the single controller owner thread; `SolveApp` is constructed and owned there.
+        // 6. Spawn the single controller owner thread; `SolveApp` is constructed and owned there,
+        //    and the owner thread co-owns the workspace lock so dropping a timed-out runtime never
+        //    releases the lock while live work or the owner thread continues running.
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let owner_shared = Arc::clone(&shared);
         let path_scope = workspace.path_scope();
+        let owner_lock = workspace.lock_arc();
         let owner_epoch = server_epoch.clone();
         let owner_apply_off_thread = config.apply_off_thread;
         let owner_thread = std::thread::Builder::new()
@@ -582,7 +592,7 @@ impl HostedRuntime {
             .stack_size(OWNER_THREAD_STACK_SIZE)
             .spawn(move || {
                 solidcraft_engine::io::vfs::scoped(Some(path_scope), || {
-                    run_owner_loop(owner_shared, owner_epoch, bound_addr, import_cache_dir, owner_apply_off_thread, init_tx);
+                    run_owner_loop(owner_shared, owner_epoch, bound_addr, import_cache_dir, owner_apply_off_thread, owner_lock, init_tx);
                 });
             })
             .map_err(ServeError::OwnerSpawnFailed)?;
@@ -661,7 +671,7 @@ impl HostedRuntime {
     pub fn wait_for_shutdown_request(&self) {
         let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         while !st.shutdown_requested && !st.owner_exited {
-            st = self.shared.owner_wake.wait(st).unwrap_or_else(|e| e.into_inner());
+            st = self.shared.shutdown_requested_cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -787,6 +797,7 @@ fn run_owner_loop(
     bound_addr: SocketAddr,
     import_cache_dir: PathBuf,
     apply_off_thread: Option<Duration>,
+    owner_lock: Arc<WorkspaceLock>,
     init_tx: mpsc::SyncSender<Result<(), String>>,
 ) {
     let wake_shared = Arc::clone(&shared);
@@ -800,9 +811,11 @@ fn run_owner_loop(
     let mut controller = match HostedController::try_new(Session::default(), config) {
         Ok(controller) => controller,
         Err(reason) => {
+            drop(owner_lock);
             let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.owner_exited = true;
             shared.shutdown_done.notify_all();
+            shared.shutdown_requested_cv.notify_all();
             let _ = init_tx.send(Err(reason));
             return;
         }
@@ -814,6 +827,7 @@ fn run_owner_loop(
     let mut timer_wakeups_processed: u64 = 0;
     let mut worker_completions_processed: u64 = 0;
     let mut total_workers_reaped: usize = 0;
+    let mut polled_on_shutdown = false;
 
     let initial_snapshot = Arc::new(controller.snapshot());
     {
@@ -863,8 +877,15 @@ fn run_owner_loop(
                     worker_triggered = true;
                     break;
                 }
-                if shutdown_requested && !controller.is_busy() {
-                    break;
+                if shutdown_requested {
+                    if !controller.is_busy() {
+                        break;
+                    }
+                    if !polled_on_shutdown {
+                        polled_on_shutdown = true;
+                        worker_triggered = true;
+                        break;
+                    }
                 }
                 let now = Instant::now();
                 if let Some(deadline) = timers.next_deadline() {
@@ -1113,6 +1134,13 @@ fn run_owner_loop(
                 timer_wakeups_processed,
                 worker_completions_processed,
             ));
+            // Drop controller (all workers already reaped) and release the owner's lock handle
+            // before publishing `Stopped`. During normal `HostedRuntime::shutdown()`, the runtime
+            // still holds its own `Arc<WorkspaceLock>` until owner/signals/listener finish; when a
+            // timed-out runtime was already dropped, this releases the workspace lock strictly
+            // after active work and controller teardown actually complete.
+            drop(controller);
+            drop(owner_lock);
             {
                 let mut guard = shared.status.write().unwrap_or_else(|e| e.into_inner());
                 *guard = Arc::clone(&final_status);
@@ -1123,6 +1151,7 @@ fn run_owner_loop(
             st.owner_exited = true;
             st.shutdown_report = Some(ShutdownReport { server_epoch, final_status, discarded_idle_draft, workers_reaped: total_workers_reaped });
             shared.shutdown_done.notify_all();
+            shared.shutdown_requested_cv.notify_all();
             break;
         }
     }
