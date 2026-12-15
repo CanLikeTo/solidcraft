@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1
+# Native ARM64 cross-builder for Linux x86-64 verification binaries.
+# Used when a 16 KiB-page ARM64 host cannot run x86-64 rustc under QEMU,
+# while still producing genuine x86_64-unknown-linux-gnu ELF binaries to
+# execute inside the linux/amd64 runtime container.
+
+FROM solidcraft-remote-dev:arm64
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      file \
+      g++-x86-64-linux-gnu \
+      gcc-x86-64-linux-gnu \
+      libc6-dev-amd64-cross \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN rustup target add x86_64-unknown-linux-gnu \
+ && git config --global --add safe.directory /workspace \
+ && git config --global --add safe.directory /home/rael/solidcraft/.git
+
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc
+ENV CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc
+ENV CXX_x86_64_unknown_linux_gnu=x86_64-linux-gnu-g++
+ENV AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar
+ENV PKG_CONFIG_ALLOW_CROSS=1
+
+WORKDIR /workspace

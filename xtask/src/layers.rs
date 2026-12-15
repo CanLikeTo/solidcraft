@@ -140,6 +140,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("panel-layout", Class::Shared),
     // Semantic UI snapshots and intents shared by all hosts (D1).
     ("ui-intent", Class::Shared),
+    // Toolkit-free owned envelopes shared by the hosted native controller and thin browser host (D06).
+    ("remote-protocol", Class::Shared),
     // SolidCraft's look, ready to install into the kit: icon masters and roles, code-drawn glyphs, IBM Plex faces, built-in themes
     ("look", Class::Shared),
     // the control channel: the per-launch token and its files, what a request still running does (#12946)
@@ -161,6 +163,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("cli", Class::Exempt),
     ("quicklook", Class::Exempt),
     ("web", Class::Exempt),
+    // the thin engine-free browser host for server mode (D02 / D06 / M0/T02)
+    ("remote-web", Class::Exempt),
     // the UI kit's component gallery (docs.solidcraft.io/kit/), desktop and browser
     ("ui-kit-gallery", Class::Exempt),
     ("xtask", Class::Exempt),
@@ -221,7 +225,7 @@ fn intra_layer_allowed(from: &str, to: &str) -> bool {
 pub const UI_CRATES: &[&str] = &["egui", "eframe", "egui-wgpu", "wgpu", "winit", "egui_kittest", "rfd", "bevy*"];
 
 /// Shared packages whose normal and build dependency trees must stay toolkit-free (D10).
-pub const TOOLKIT_FREE: &[&str] = &["color", "control", "panel-layout", "ui-intent", "ui-text", "viewport", "views"];
+pub const TOOLKIT_FREE: &[&str] = &["color", "control", "panel-layout", "remote-protocol", "ui-intent", "ui-text", "viewport", "views"];
 
 /// First layer allowed to use UI crates.
 pub const UI_MIN_LAYER: u8 = 5;

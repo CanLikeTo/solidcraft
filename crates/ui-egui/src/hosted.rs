@@ -1,0 +1,1761 @@
+//! Hosted controller seam, owned `ToolBody` snapshot/intent adapter, and CPU scene projection
+//! for M0/T02 (`CanLikeTo/solidcraft#3`).
+//!
+//! All borrowed `Field<'a>` trees and mutable `SolveApp`/`Session` state remain on the native
+//! controller owner thread. Only owned `solidcraft-ui-intent` and `solidcraft-remote-protocol`
+//! payloads cross the boundary.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Value, json};
+use solidcraft_engine::{Sel, Session};
+use solidcraft_remote_protocol::{
+    DisplayBody, IntentOutcome, ProofAction, ProofIntentReply, ProofIntentRequest, ProofSnapshot, RefusalCode, ScenePayload, ToolPresentation,
+};
+use solidcraft_ui_intent::form::{Accessory, Element, Field, GeometryPick, PickOutcome, ResultSeverity};
+use solidcraft_ui_intent::{
+    Act, Action, ActionRef, ActionSetPurpose, Availability, Cardinality, ChoiceOption, CommitPolicy, Described, Emphasis, GroupPurpose, Hints,
+    InstanceEpoch, Intent, Lifetime, ModuleId, Node, NodeId, NodeKind, Phase, Role, Severity, Text, TextRole, UiAction, ValueData, ValueNode,
+    ValueType,
+};
+
+use crate::dialogs::tool_body::{Picks, ToolBody};
+use crate::dialogs::{self, DialogStepInput, PickSlots};
+use crate::{HostedConfig, SolveApp};
+
+/// Stable `ui-intent` module identifier for the hosted tool panel.
+pub const TOOL_PANEL_MODULE: &str = "tool_panel";
+
+const OK_NODE_PATH: &str = "tool_panel/actions/ok";
+const CANCEL_NODE_PATH: &str = "tool_panel/actions/cancel";
+const DEFAULT_BODY_COLOR: [u8; 3] = [174, 186, 202];
+
+/// Injective, deterministic encoder mapping any raw field identifier into a valid `ui-intent`
+/// [`NodeId`] path segment (`[a-z0-9_.:-]+`).
+pub fn encode_field_segment(raw: &str) -> String {
+    if raw.is_empty() {
+        return "_empty".into();
+    }
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!(":{byte:02x}"));
+        }
+    }
+    out
+}
+
+/// Build the full field ancestry [`NodeId`] for a field under `tool_panel/fields`.
+pub fn field_node_id(ancestry: &[&str], field_id: &str) -> Result<NodeId, String> {
+    let mut path = format!("{TOOL_PANEL_MODULE}/fields");
+    for ancestor in ancestry {
+        path.push('/');
+        path.push_str(&encode_field_segment(ancestor));
+    }
+    path.push('/');
+    path.push_str(&encode_field_segment(field_id));
+    NodeId::new(path).map_err(|e| format!("invalid field node id for `{field_id}`: {e}"))
+}
+
+fn translate_label(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    solidcraft_ui_text::tr_label(raw).to_owned()
+}
+
+fn child_node_id(parent: &NodeId, segment: &str) -> Result<NodeId, String> {
+    parent.child(&encode_field_segment(segment)).map_err(|e| format!("invalid child node id `{segment}` under `{parent}`: {e}"))
+}
+
+fn selection_summary(items: &[Sel]) -> String {
+    if items.is_empty() {
+        return "None".into();
+    }
+    items
+        .iter()
+        .map(|sel| match sel {
+            Sel::Body { name } => name.clone(),
+            Sel::Face { body, index, .. } => format!("{body} face {index}"),
+            Sel::Edge { body, index, .. } => format!("{body} edge {index}"),
+            Sel::Vertex { body, .. } => format!("{body} vertex"),
+            Sel::Plane { name, .. } => name.clone(),
+            Sel::Axis { name, .. } => name.clone(),
+            Sel::ConstructionPoint { name, .. } => name.clone(),
+            Sel::SketchPoint { id, .. } | Sel::ExternalSketchPoint { id, .. } | Sel::PlacedSketchPoint { id, .. } => format!("Point {id}"),
+            Sel::Profile { sketch, index } => format!("Sketch {sketch} profile {index}"),
+            _ => "Selected".into(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum IntentBindResult {
+    Unmatched,
+    Consumed,
+    Refused(RefusalCode, String),
+}
+
+struct PendingIntent {
+    intent: Intent,
+}
+
+/// Owned `ToolBody` host that translates a dialog's borrowed [`Field`] tree into an owned
+/// `solidcraft-ui-intent` [`Node`] tree and optionally rebinds & consumes a single validated
+/// [`Intent`] by full field ancestry.
+pub struct OwnedToolBody<'r> {
+    root_id: NodeId,
+    fields_root_id: NodeId,
+    picks_root_id: NodeId,
+    ancestry: Vec<String>,
+    nodes: Vec<Node>,
+    pick_nodes: Vec<Node>,
+    picks: Option<PickSlots>,
+    pending: Option<PendingIntent>,
+    bind_result: IntentBindResult,
+    unsupported: Option<String>,
+    revisions: &'r mut BTreeMap<NodeId, (ValueData, u64)>,
+}
+
+impl<'r> OwnedToolBody<'r> {
+    fn new(pending: Option<Intent>, revisions: &'r mut BTreeMap<NodeId, (ValueData, u64)>) -> Result<Self, String> {
+        let root_id = NodeId::new(TOOL_PANEL_MODULE).map_err(|e| e.to_string())?;
+        let fields_root_id = root_id.child("fields").map_err(|e| e.to_string())?;
+        let picks_root_id = root_id.child("picks").map_err(|e| e.to_string())?;
+        Ok(Self {
+            root_id,
+            fields_root_id,
+            picks_root_id,
+            ancestry: Vec::new(),
+            nodes: Vec::new(),
+            pick_nodes: Vec::new(),
+            picks: None,
+            pending: pending.map(|intent| PendingIntent { intent }),
+            bind_result: IntentBindResult::Unmatched,
+            unsupported: None,
+            revisions,
+        })
+    }
+
+    fn record_unsupported(&mut self, detail: String) {
+        if self.unsupported.is_none() {
+            self.unsupported = Some(detail);
+        }
+    }
+
+    fn current_field_id(&self, field_id: &str) -> Result<NodeId, String> {
+        let mut id = self.fields_root_id.clone();
+        for segment in &self.ancestry {
+            id = id.child(segment).map_err(|e| format!("invalid ancestry segment `{segment}`: {e}"))?;
+        }
+        child_node_id(&id, field_id)
+    }
+
+    fn value_revision(&mut self, id: &NodeId, data: &ValueData) -> u64 {
+        match self.revisions.get_mut(id) {
+            Some((prev, rev)) if prev == data => *rev,
+            Some((prev, rev)) => {
+                *prev = data.clone();
+                *rev = rev.saturating_add(1);
+                *rev
+            }
+            None => {
+                self.revisions.insert(id.clone(), (data.clone(), 1));
+                1
+            }
+        }
+    }
+
+    fn take_matching_intent(&mut self, target: &NodeId) -> Option<Intent> {
+        let matches = self.pending.as_ref().is_some_and(|p| &p.intent.node == target);
+        if matches { self.pending.take().map(|p| p.intent) } else { None }
+    }
+
+    fn finish_bind(&mut self, result: IntentBindResult) {
+        if matches!(self.bind_result, IntentBindResult::Unmatched) {
+            self.bind_result = result;
+        }
+    }
+
+    fn build_geometry_pick_group(
+        &mut self,
+        group_id: NodeId,
+        label: &str,
+        summary: String,
+        filled: bool,
+        clearable: bool,
+        enabled: bool,
+    ) -> Result<(Node, bool), String> {
+        let summary_id = child_node_id(&group_id, "summary")?;
+        let pick_id = child_node_id(&group_id, "pick")?;
+        let clear_id = child_node_id(&group_id, "clear")?;
+
+        if let Some(intent) = self.take_matching_intent(&pick_id) {
+            let _ = intent;
+            self.finish_bind(IntentBindResult::Refused(RefusalCode::DisabledControl, format!("viewport picking for `{label}` is unavailable in G0")));
+        }
+
+        let mut clear_clicked = false;
+        if let Some(intent) = self.take_matching_intent(&clear_id) {
+            if !enabled || !filled || !clearable {
+                self.finish_bind(IntentBindResult::Refused(RefusalCode::DisabledControl, format!("clear for `{label}` is currently unavailable")));
+            } else if matches!(intent.act, Act::Activate) {
+                clear_clicked = true;
+                self.finish_bind(IntentBindResult::Consumed);
+            } else {
+                self.finish_bind(IntentBindResult::Refused(RefusalCode::InvalidValue, format!("expected Activate intent for `{clear_id}`")));
+            }
+        }
+
+        let actions_id = child_node_id(&group_id, "actions")?;
+        let mut actions = vec![Node {
+            id: pick_id,
+            kind: NodeKind::Action(Action {
+                label: Text::User("Pick in viewport".into()),
+                icon: None,
+                action: ActionRef::Ui(UiAction::Toggle),
+                availability: Availability::Disabled(Text::User("Viewport picking is not enabled in G0".into())),
+                checked: None,
+                pressed: false,
+                busy: false,
+                help: Some(Text::User("Interactive 3D picking is deferred to T05/T09.".into())),
+                shortcut: None,
+            }),
+            hints: Hints::default(),
+        }];
+        if filled && clearable {
+            actions.push(Node {
+                id: clear_id.clone(),
+                kind: NodeKind::Action(Action {
+                    label: Text::User("Clear".into()),
+                    icon: None,
+                    action: ActionRef::Ui(UiAction::Dismiss { node: clear_id }),
+                    availability: if enabled { Availability::Enabled } else { Availability::Disabled(Text::User("Field is disabled".into())) },
+                    checked: None,
+                    pressed: false,
+                    busy: false,
+                    help: Some(Text::User(format!("Clear `{label}` selection"))),
+                    shortcut: None,
+                }),
+                hints: Hints::default(),
+            });
+        }
+        let children = vec![
+            Node {
+                id: summary_id,
+                kind: NodeKind::Readout { label: Text::User(label.to_owned()), value: Text::User(summary) },
+                hints: Hints::default(),
+            },
+            Node {
+                id: actions_id,
+                kind: NodeKind::ActionSet { purpose: ActionSetPurpose::Plain, label: None, children: actions, reorder: None },
+                hints: Hints::default(),
+            },
+        ];
+
+        Ok((
+            Node { id: group_id, kind: NodeKind::Group { purpose: GroupPurpose::Section, label: None, children }, hints: Hints::default() },
+            clear_clicked,
+        ))
+    }
+
+    fn visit_fields<'a>(&mut self, fields: Vec<Field<'a>>) -> Vec<Node> {
+        let mut out = Vec::new();
+        for field in fields {
+            if self.unsupported.is_some() {
+                break;
+            }
+            if let Some(node) = self.visit_field(field) {
+                out.push(node);
+            }
+        }
+        out
+    }
+
+    fn visit_field<'a>(&mut self, field: Field<'a>) -> Option<Node> {
+        let node_id = match self.current_field_id(field.id) {
+            Ok(id) => id,
+            Err(err) => {
+                self.record_unsupported(err);
+                return None;
+            }
+        };
+        let availability =
+            if field.enabled { Availability::Enabled } else { Availability::Disabled(Text::User("Control is currently unavailable".into())) };
+        let help = field.help.filter(|h| !h.is_empty()).map(|h| Text::User(translate_label(h)));
+
+        match field.element {
+            Element::Expression { label, value, hint, .. } => {
+                if let Some(intent) = self.take_matching_intent(&node_id) {
+                    if !field.enabled {
+                        self.finish_bind(IntentBindResult::Refused(RefusalCode::DisabledControl, format!("field `{node_id}` is disabled")));
+                    } else {
+                        match intent.act {
+                            Act::Set(ValueData::Expression(next)) => {
+                                if intent.phase != Phase::Cancel {
+                                    *value = next;
+                                }
+                                self.finish_bind(IntentBindResult::Consumed);
+                            }
+                            _ => {
+                                self.finish_bind(IntentBindResult::Refused(
+                                    RefusalCode::InvalidValue,
+                                    format!("field `{node_id}` expects an Expression value"),
+                                ));
+                            }
+                        }
+                    }
+                }
+                let data = ValueData::Expression(value.clone());
+                let revision = self.value_revision(&node_id, &data);
+                let field_help = help.or_else(|| (!hint.is_empty()).then(|| Text::User(translate_label(hint))));
+                Some(Node {
+                    id: node_id,
+                    kind: NodeKind::Value(ValueNode {
+                        label: Some(Text::User(translate_label(label))),
+                        ty: ValueType::Expression,
+                        value: data,
+                        revision,
+                        availability,
+                        commit: CommitPolicy::OnSubmit,
+                        help: field_help,
+                    }),
+                    hints: Hints::default(),
+                })
+            }
+            Element::Text { label, value, placeholder, changed } => {
+                if let Some(intent) = self.take_matching_intent(&node_id) {
+                    if !field.enabled {
+                        self.finish_bind(IntentBindResult::Refused(RefusalCode::DisabledControl, format!("field `{node_id}` is disabled")));
+                    } else {
+                        match intent.act {
+                            Act::Set(ValueData::Text(next)) => {
+                                if intent.phase != Phase::Cancel {
+                                    *value = next;
+                                    if let Some(flag) = changed {
+                                        *flag = true;
+                                    }
+                                }
+                                self.finish_bind(IntentBindResult::Consumed);
+                            }
+                            _ => {
+                                self.finish_bind(IntentBindResult::Refused(
+                                    RefusalCode::InvalidValue,
+                                    format!("field `{node_id}` expects a Text value"),
+                                ));
+                            }
+                        }
+                    }
+                }
+                let data = ValueData::Text(value.clone());
+                let revision = self.value_revision(&node_id, &data);
+                let field_help = help.or_else(|| (!placeholder.is_empty()).then(|| Text::User(translate_label(placeholder))));
+                Some(Node {
+                    id: node_id,
+                    kind: NodeKind::Value(ValueNode {
+                        label: Some(Text::User(translate_label(label))),
+                        ty: ValueType::Text,
+                        value: data,
+                        revision,
+                        availability,
+                        commit: CommitPolicy::OnSubmit,
+                        help: field_help,
+                    }),
+                    hints: Hints::default(),
+                })
+            }
+            Element::Choice { label, selected, options, targets, picked } => {
+                let option_ids: Vec<String> = options
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, _)| {
+                        targets
+                            .and_then(|t| t.get(idx).copied())
+                            .filter(|t| !t.trim().is_empty())
+                            .map(encode_field_segment)
+                            .unwrap_or_else(|| format!("opt_{idx}"))
+                    })
+                    .collect();
+
+                if let Some(intent) = self.take_matching_intent(&node_id) {
+                    if !field.enabled {
+                        self.finish_bind(IntentBindResult::Refused(RefusalCode::DisabledControl, format!("choice `{node_id}` is disabled")));
+                    } else {
+                        match intent.act {
+                            Act::Set(ValueData::Choice(picks)) if picks.len() == 1 => {
+                                let wanted = &picks[0];
+                                if let Some(idx) = option_ids.iter().position(|id| id == wanted) {
+                                    *selected = idx;
+                                    if let Some(flag) = picked {
+                                        *flag = true;
+                                    }
+                                    self.finish_bind(IntentBindResult::Consumed);
+                                } else {
+                                    self.finish_bind(IntentBindResult::Refused(
+                                        RefusalCode::InvalidValue,
+                                        format!("choice `{node_id}` has no option `{wanted}`"),
+                                    ));
+                                }
+                            }
+                            _ => {
+                                self.finish_bind(IntentBindResult::Refused(
+                                    RefusalCode::InvalidValue,
+                                    format!("choice `{node_id}` expects a single Choice option id"),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                let choice_options: Vec<ChoiceOption> = options
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, opt)| ChoiceOption {
+                        id: option_ids.get(idx).cloned().unwrap_or_else(|| format!("opt_{idx}")),
+                        label: Text::User(translate_label(opt)),
+                        icon: None,
+                        availability: Availability::Enabled,
+                    })
+                    .collect();
+                let current_id = option_ids.get(*selected).or_else(|| option_ids.first()).cloned();
+                let data = ValueData::Choice(current_id.into_iter().collect());
+                let revision = self.value_revision(&node_id, &data);
+                Some(Node {
+                    id: node_id,
+                    kind: NodeKind::Value(ValueNode {
+                        label: Some(Text::User(translate_label(label))),
+                        ty: ValueType::Choice { options: choice_options, cardinality: Cardinality::One },
+                        value: data,
+                        revision,
+                        availability,
+                        commit: CommitPolicy::OnChange,
+                        help,
+                    }),
+                    hints: Hints::default(),
+                })
+            }
+            Element::Binary { label, value, options } => {
+                let option_ids = ["opt_0".to_owned(), "opt_1".to_owned()];
+                if let Some(intent) = self.take_matching_intent(&node_id) {
+                    if !field.enabled {
+                        self.finish_bind(IntentBindResult::Refused(RefusalCode::DisabledControl, format!("binary choice `{node_id}` is disabled")));
+                    } else {
+                        match intent.act {
+                            Act::Set(ValueData::Choice(picks)) if picks.len() == 1 => {
+                                if let Some(idx) = option_ids.iter().position(|id| id == &picks[0]) {
+                                    *value = idx == 1;
+                                    self.finish_bind(IntentBindResult::Consumed);
+                                } else {
+                                    self.finish_bind(IntentBindResult::Refused(
+                                        RefusalCode::InvalidValue,
+                                        format!("binary choice `{node_id}` has no option `{}`", picks[0]),
+                                    ));
+                                }
+                            }
+                            _ => {
+                                self.finish_bind(IntentBindResult::Refused(
+                                    RefusalCode::InvalidValue,
+                                    format!("binary choice `{node_id}` expects a Choice value"),
+                                ));
+                            }
+                        }
+                    }
+                }
+                let choice_options = vec![
+                    ChoiceOption {
+                        id: option_ids[0].clone(),
+                        label: Text::User(translate_label(options[0])),
+                        icon: None,
+                        availability: Availability::Enabled,
+                    },
+                    ChoiceOption {
+                        id: option_ids[1].clone(),
+                        label: Text::User(translate_label(options[1])),
+                        icon: None,
+                        availability: Availability::Enabled,
+                    },
+                ];
+                let data = ValueData::Choice(vec![option_ids[usize::from(*value)].clone()]);
+                let revision = self.value_revision(&node_id, &data);
+                Some(Node {
+                    id: node_id,
+                    kind: NodeKind::Value(ValueNode {
+                        label: Some(Text::User(translate_label(label))),
+                        ty: ValueType::Choice { options: choice_options, cardinality: Cardinality::One },
+                        value: data,
+                        revision,
+                        availability,
+                        commit: CommitPolicy::OnChange,
+                        help,
+                    }),
+                    hints: Hints::default(),
+                })
+            }
+            Element::Toggle(label, value) => {
+                if let Some(intent) = self.take_matching_intent(&node_id) {
+                    if !field.enabled {
+                        self.finish_bind(IntentBindResult::Refused(RefusalCode::DisabledControl, format!("toggle `{node_id}` is disabled")));
+                    } else {
+                        match intent.act {
+                            Act::Set(ValueData::Bool(next)) => {
+                                *value = next;
+                                self.finish_bind(IntentBindResult::Consumed);
+                            }
+                            _ => {
+                                self.finish_bind(IntentBindResult::Refused(
+                                    RefusalCode::InvalidValue,
+                                    format!("toggle `{node_id}` expects a Bool value"),
+                                ));
+                            }
+                        }
+                    }
+                }
+                let data = ValueData::Bool(*value);
+                let revision = self.value_revision(&node_id, &data);
+                Some(Node {
+                    id: node_id,
+                    kind: NodeKind::Value(ValueNode {
+                        label: Some(Text::User(translate_label(label))),
+                        ty: ValueType::Bool,
+                        value: data,
+                        revision,
+                        availability,
+                        commit: CommitPolicy::OnChange,
+                        help,
+                    }),
+                    hints: Hints::default(),
+                })
+            }
+            Element::Action { label, enabled: action_enabled, clicked, .. } => {
+                let effective_enabled = field.enabled && action_enabled;
+                if let Some(intent) = self.take_matching_intent(&node_id) {
+                    if !effective_enabled {
+                        self.finish_bind(IntentBindResult::Refused(RefusalCode::DisabledControl, format!("action `{node_id}` is disabled")));
+                    } else if matches!(intent.act, Act::Activate) {
+                        *clicked = true;
+                        self.finish_bind(IntentBindResult::Consumed);
+                    } else {
+                        self.finish_bind(IntentBindResult::Refused(RefusalCode::InvalidValue, format!("action `{node_id}` expects Activate")));
+                    }
+                }
+                Some(Node {
+                    id: node_id,
+                    kind: NodeKind::Action(Action {
+                        label: Text::User(translate_label(label)),
+                        icon: None,
+                        action: ActionRef::Ui(UiAction::Toggle),
+                        availability: if effective_enabled {
+                            Availability::Enabled
+                        } else {
+                            Availability::Disabled(Text::User("Action is disabled".into()))
+                        },
+                        checked: None,
+                        pressed: false,
+                        busy: false,
+                        help,
+                        shortcut: None,
+                    }),
+                    hints: Hints::default(),
+                })
+            }
+            Element::Hint(text) => Some(Node {
+                id: node_id,
+                kind: NodeKind::Text { role: TextRole::Hint, text: Text::User(translate_label(text)) },
+                hints: Hints::default(),
+            }),
+            Element::Status(text, severity) => {
+                let mapped = match severity {
+                    ResultSeverity::Normal => Severity::Info,
+                    ResultSeverity::Warning => Severity::Warning,
+                    ResultSeverity::Error => Severity::Error,
+                };
+                Some(Node {
+                    id: node_id,
+                    kind: NodeKind::Notice {
+                        severity: mapped,
+                        text: Text::User(translate_label(text)),
+                        actions: Vec::new(),
+                        lifetime: Lifetime::Persistent,
+                    },
+                    hints: Hints::default(),
+                })
+            }
+            Element::Value(label, value) => Some(Node {
+                id: node_id,
+                kind: NodeKind::Readout { label: Text::User(translate_label(label)), value: Text::User(translate_label(value)) },
+                hints: Hints::default(),
+            }),
+            Element::Section { label, children, .. } => {
+                self.ancestry.push(encode_field_segment(field.id));
+                let child_nodes = self.visit_fields(children);
+                self.ancestry.pop();
+                Some(Node {
+                    id: node_id,
+                    kind: NodeKind::Group { purpose: GroupPurpose::Section, label: Some(Text::User(translate_label(label))), children: child_nodes },
+                    hints: Hints::default(),
+                })
+            }
+            Element::Accessory(Accessory::Removable { label, summary, tip, remove }) => {
+                let summary_id = match child_node_id(&node_id, "summary") {
+                    Ok(id) => id,
+                    Err(err) => {
+                        self.record_unsupported(err);
+                        return None;
+                    }
+                };
+                let remove_id = match child_node_id(&node_id, "remove") {
+                    Ok(id) => id,
+                    Err(err) => {
+                        self.record_unsupported(err);
+                        return None;
+                    }
+                };
+                if let Some(intent) = self.take_matching_intent(&remove_id) {
+                    if !field.enabled {
+                        self.finish_bind(IntentBindResult::Refused(
+                            RefusalCode::DisabledControl,
+                            format!("removable accessory `{remove_id}` is disabled"),
+                        ));
+                    } else if matches!(intent.act, Act::Activate) {
+                        *remove = true;
+                        self.finish_bind(IntentBindResult::Consumed);
+                    } else {
+                        self.finish_bind(IntentBindResult::Refused(
+                            RefusalCode::InvalidValue,
+                            format!("removable accessory `{remove_id}` expects Activate"),
+                        ));
+                    }
+                }
+                Some(Node {
+                    id: node_id,
+                    kind: NodeKind::Group {
+                        purpose: GroupPurpose::Section,
+                        label: None,
+                        children: vec![
+                            Node {
+                                id: summary_id,
+                                kind: NodeKind::Readout { label: Text::User(translate_label(label)), value: Text::User(summary.to_owned()) },
+                                hints: Hints::default(),
+                            },
+                            Node {
+                                id: remove_id.clone(),
+                                kind: NodeKind::Action(Action {
+                                    label: Text::User("Remove".into()),
+                                    icon: None,
+                                    action: ActionRef::Ui(UiAction::Dismiss { node: remove_id }),
+                                    availability,
+                                    checked: None,
+                                    pressed: false,
+                                    busy: false,
+                                    help: (!tip.is_empty()).then(|| Text::User(tip.to_owned())),
+                                    shortcut: None,
+                                }),
+                                hints: Hints::default(),
+                            },
+                        ],
+                    },
+                    hints: Hints::default(),
+                })
+            }
+            Element::Accessory(Accessory::GeometryPick(pick, outcome)) => self.visit_geometry_pick(node_id, pick, outcome, field.enabled),
+            Element::Step { .. } => {
+                self.record_unsupported(format!("unsupported Element::Step at `{node_id}`"));
+                None
+            }
+            Element::Reference { .. } => {
+                self.record_unsupported(format!("unsupported Element::Reference at `{node_id}`"));
+                None
+            }
+            Element::Group { .. } => {
+                self.record_unsupported(format!("unsupported Element::Group at `{node_id}`"));
+                None
+            }
+            Element::Numeric(_) => {
+                self.record_unsupported(format!("unsupported Element::Numeric at `{node_id}`"));
+                None
+            }
+            Element::Content(_) => {
+                self.record_unsupported(format!("unsupported Element::Content at `{node_id}`"));
+                None
+            }
+            Element::Control(_) => {
+                self.record_unsupported(format!("unsupported Element::Control at `{node_id}`"));
+                None
+            }
+            Element::Accessory(_) => {
+                self.record_unsupported(format!("unsupported Element::Accessory variant at `{node_id}`"));
+                None
+            }
+        }
+    }
+
+    fn visit_geometry_pick(&mut self, node_id: NodeId, pick: &GeometryPick<'_>, outcome: &mut PickOutcome, enabled: bool) -> Option<Node> {
+        outcome.shown = true;
+        let label = translate_label(pick.label);
+        let summary = if pick.filled { pick.prompt.to_owned() } else { "None".into() };
+        match self.build_geometry_pick_group(node_id, &label, summary, pick.filled, pick.clearable, enabled && pick.available) {
+            Ok((node, cleared)) => {
+                if cleared {
+                    outcome.clear = true;
+                }
+                Some(node)
+            }
+            Err(err) => {
+                self.record_unsupported(err);
+                None
+            }
+        }
+    }
+
+    fn finish_described(
+        self,
+        title: String,
+        instance: InstanceEpoch,
+        ok_label: &str,
+        cancel_label: &str,
+        applying: bool,
+        error: Option<&str>,
+    ) -> Result<Described, String> {
+        if let Some(reason) = self.unsupported {
+            return Err(reason);
+        }
+        let mut children = Vec::new();
+        if !self.pick_nodes.is_empty() {
+            children.push(Node {
+                id: self.picks_root_id,
+                kind: NodeKind::Group { purpose: GroupPurpose::Section, label: None, children: self.pick_nodes },
+                hints: Hints::default(),
+            });
+        }
+        if !self.nodes.is_empty() {
+            children.push(Node {
+                id: self.fields_root_id,
+                kind: NodeKind::Group { purpose: GroupPurpose::Section, label: None, children: self.nodes },
+                hints: Hints::default(),
+            });
+        }
+        if let Some(err) = error {
+            let err_id = self.root_id.child("error").map_err(|e| e.to_string())?;
+            children.push(Node {
+                id: err_id,
+                kind: NodeKind::Notice {
+                    severity: Severity::Error,
+                    text: Text::User(err.to_owned()),
+                    actions: Vec::new(),
+                    lifetime: Lifetime::Persistent,
+                },
+                hints: Hints::default(),
+            });
+        }
+        if applying {
+            let progress_id = self.root_id.child("progress").map_err(|e| e.to_string())?;
+            children.push(Node {
+                id: progress_id,
+                kind: NodeKind::Progress { label: Text::User("Computing…".into()), fraction: None },
+                hints: Hints::default(),
+            });
+        }
+        let actions_id = self.root_id.child("actions").map_err(|e| e.to_string())?;
+        let ok_id = NodeId::new(OK_NODE_PATH).map_err(|e| e.to_string())?;
+        let cancel_id = NodeId::new(CANCEL_NODE_PATH).map_err(|e| e.to_string())?;
+        let mut action_nodes = Vec::new();
+        if !ok_label.trim().is_empty() {
+            action_nodes.push(Node {
+                id: ok_id,
+                kind: NodeKind::Action(Action {
+                    label: Text::User(translate_label(ok_label)),
+                    icon: None,
+                    action: ActionRef::Ui(UiAction::Toggle),
+                    availability: if applying { Availability::Disabled(Text::User("Applying…".into())) } else { Availability::Enabled },
+                    checked: None,
+                    pressed: false,
+                    busy: applying,
+                    help: None,
+                    shortcut: Some("Enter".into()),
+                }),
+                hints: Hints { emphasis: Some(Emphasis::Accent), ..Default::default() },
+            });
+        }
+        action_nodes.push(Node {
+            id: cancel_id.clone(),
+            kind: NodeKind::Action(Action {
+                label: Text::User(translate_label(cancel_label)),
+                icon: None,
+                action: ActionRef::Ui(UiAction::Dismiss { node: cancel_id }),
+                availability: Availability::Enabled,
+                checked: None,
+                pressed: false,
+                busy: false,
+                help: None,
+                shortcut: Some("Esc".into()),
+            }),
+            hints: Hints::default(),
+        });
+        children.push(Node {
+            id: actions_id,
+            kind: NodeKind::ActionSet { purpose: ActionSetPurpose::Exit, label: None, children: action_nodes, reorder: None },
+            hints: Hints::default(),
+        });
+
+        let root = Node {
+            id: self.root_id,
+            kind: NodeKind::Group { purpose: GroupPurpose::Section, label: Some(Text::User(title)), children },
+            hints: Hints::default(),
+        };
+        if let Err(errors) = solidcraft_ui_intent::validate(&root) {
+            let summary = errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
+            return Err(format!("generated tool description failed ui-intent validation: {summary}"));
+        }
+        let module = ModuleId::new(TOOL_PANEL_MODULE).map_err(|e| e.to_string())?;
+        Ok(Described { module, role: Role::ToolPanel, instance, root })
+    }
+}
+
+impl ToolBody for OwnedToolBody<'_> {
+    fn picks(&mut self, mut picks: Picks<'_>) {
+        let range = picks.roles();
+        let entries: Vec<(usize, String, String, bool)> = range
+            .clone()
+            .zip(picks.inputs().iter())
+            .filter(|(_, inp)| !inp.follows_control)
+            .map(|(role, inp)| (role, translate_label(inp.label), selection_summary(&inp.items), !inp.items.is_empty()))
+            .collect();
+        for (role, label, summary, filled) in entries {
+            let role_id = match self.picks_root_id.child(&format!("role_{role}")) {
+                Ok(id) => id,
+                Err(err) => {
+                    self.record_unsupported(err.to_string());
+                    return;
+                }
+            };
+            match self.build_geometry_pick_group(role_id, &label, summary, filled, true, true) {
+                Ok((node, cleared)) => {
+                    if cleared {
+                        picks.clear(role);
+                    }
+                    self.pick_nodes.push(node);
+                }
+                Err(err) => {
+                    self.record_unsupported(err);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn fields(&mut self, fields: Vec<Field<'_>>) {
+        let _ = self.show(fields);
+    }
+
+    fn show<'a>(&mut self, fields: impl IntoIterator<Item = Field<'a>>) -> bool {
+        let mut owned = match self.picks.take() {
+            Some(mut picks) => {
+                let nodes = picks.present(fields, |fields| self.visit_fields(fields));
+                self.picks = Some(picks);
+                nodes
+            }
+            None => self.visit_fields(fields.into_iter().collect()),
+        };
+        self.nodes.append(&mut owned);
+        false
+    }
+
+    fn hold_picks(&mut self, picks: PickSlots) -> Option<PickSlots> {
+        self.picks = Some(picks);
+        None
+    }
+
+    fn release_picks(&mut self) -> Option<PickSlots> {
+        self.picks.take()
+    }
+
+    fn hide_picks(&mut self, labels: &[&'static str]) {
+        if let Some(picks) = &mut self.picks {
+            picks.hide(labels);
+        }
+    }
+
+    fn shaft_figure(
+        &mut self,
+        target: &str,
+        _preview: Option<&solidcraft_engine::cmd::SplinePreview>,
+        _view: crate::tool_form::shaft_figure::View,
+        _look: &crate::tool_form::shaft_figure::Look<'_>,
+    ) {
+        self.record_unsupported(format!("unsupported custom ToolBody::shaft_figure `{target}`"));
+    }
+
+    fn end_plate_preview(&mut self, _app: &mut SolveApp, _k: &mut crate::dialogs_end_plate::EndPlate) {
+        self.record_unsupported("unsupported custom ToolBody::end_plate_preview".into());
+    }
+
+    fn gdt_fields(
+        &mut self,
+        _draft: &mut crate::drawing_workspace::gdt::Draft,
+        _given: &crate::drawing_workspace::gdt::Given<'_>,
+    ) -> Option<&'static str> {
+        self.record_unsupported("unsupported custom ToolBody::gdt_fields".into());
+        None
+    }
+}
+
+/// Evaluate a standalone borrowed [`Field`] list through [`OwnedToolBody`] (used to prove unknown
+/// control variants explicitly report unsupported instead of silently disappearing).
+pub fn describe_fields_for_check<'a>(
+    fields: impl IntoIterator<Item = Field<'a>>,
+    instance_id: u64,
+    pending: Option<Intent>,
+) -> Result<(Described, bool), String> {
+    let mut revisions = BTreeMap::new();
+    let mut body = OwnedToolBody::new(pending, &mut revisions)?;
+    body.show(fields);
+    let consumed = matches!(body.bind_result, IntentBindResult::Consumed);
+    let instance = InstanceEpoch { module: TOOL_PANEL_MODULE.into(), instance: instance_id };
+    let described = body.finish_described("Check".into(), instance, "OK", "Cancel", false, None)?;
+    Ok((described, consumed))
+}
+
+/// Single-owner hosted controller wrapping [`SolveApp`] without window/GPU initialization.
+pub struct HostedController {
+    app: SolveApp,
+    snapshot_id: u64,
+    scene_id: u64,
+    cached_scene_key: Option<(u64, usize)>,
+    cached_scene: ScenePayload,
+    cached_total_volume_mm3: f64,
+    cached_feature_count: usize,
+    active_epoch: Option<u64>,
+    retired_epochs: BTreeSet<u64>,
+    field_revisions: BTreeMap<NodeId, (ValueData, u64)>,
+}
+
+impl HostedController {
+    /// Construct a hosted controller backed by [`SolveApp::new_hosted`].
+    pub fn new(session: Session, config: HostedConfig) -> Self {
+        let mut controller = Self {
+            app: SolveApp::new_hosted(session, config),
+            snapshot_id: 0,
+            scene_id: 0,
+            cached_scene_key: None,
+            cached_scene: ScenePayload::default(),
+            cached_total_volume_mm3: 0.0,
+            cached_feature_count: 0,
+            active_epoch: None,
+            retired_epochs: BTreeSet::new(),
+            field_revisions: BTreeMap::new(),
+        };
+        let _ = controller.app.run("document.units", json!({ "units": "mm" }));
+        controller
+    }
+
+    /// Borrow the underlying hosted [`SolveApp`] (for verification assertions on native state).
+    pub fn app(&self) -> &SolveApp {
+        &self.app
+    }
+
+    /// Mutably borrow the underlying hosted [`SolveApp`] (for native fixture setup such as
+    /// pre-populating a selection or preselected `at` placement).
+    pub fn app_mut(&mut self) -> &mut SolveApp {
+        &mut self.app
+    }
+
+    /// Capture the current authoritative [`ProofSnapshot`] without mutating committed model state.
+    pub fn snapshot(&mut self) -> ProofSnapshot {
+        self.sync_scene_cache();
+        let tool = self.describe_open_tool();
+        self.snapshot_id = self.snapshot_id.saturating_add(1);
+        let committed_session = self.committed_session();
+        let document_revision = committed_session.revision;
+        let can_undo = !committed_session.undo.is_empty();
+        let can_redo = !committed_session.redo.is_empty();
+        let body_count = self.cached_scene.bodies.len();
+        let (status, error) = match &self.app.status {
+            Some((msg, _, true)) => (None, Some(msg.clone())),
+            Some((msg, _, false)) => (Some(msg.clone()), None),
+            None => (None, None),
+        };
+        let dialog_error = self.app.dialog.as_ref().and_then(|d| d.error.clone());
+        ProofSnapshot {
+            snapshot_id: self.snapshot_id,
+            document_revision,
+            tool,
+            scene: self.cached_scene.clone(),
+            can_undo,
+            can_redo,
+            feature_count: self.cached_feature_count,
+            body_count,
+            total_volume_mm3: self.cached_total_volume_mm3,
+            applying: self.app.applying.is_some(),
+            status,
+            error: dialog_error.or(error),
+        }
+    }
+
+    /// Handle one owned [`ProofIntentRequest`] and return its outcome with the settled snapshot.
+    pub fn handle_request(&mut self, request: ProofIntentRequest) -> ProofIntentReply {
+        let outcome = match request.action {
+            ProofAction::OpenTool { command } => self.handle_open_tool(&command),
+            ProofAction::EditFeature { feature_id } => self.handle_edit_feature(feature_id),
+            ProofAction::Undo => self.handle_history("edit.undo", RefusalCode::NothingToUndo),
+            ProofAction::Redo => self.handle_history("edit.redo", RefusalCode::NothingToRedo),
+            ProofAction::Tick => self.handle_tick(),
+            ProofAction::UiIntent { intent } => self.handle_ui_intent(intent),
+        };
+        let snapshot = self.snapshot();
+        ProofIntentReply { outcome, snapshot }
+    }
+
+    /// Run one explicit completion/tick pass on the active dialog without painted egui frames.
+    pub fn tick(&mut self) -> ProofIntentReply {
+        self.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::Tick })
+    }
+
+    fn committed_session(&self) -> &Session {
+        if self.app.dialog.as_ref().is_some_and(|d| d.editing.is_some())
+            && let Some(state) = &self.app.editing_state
+        {
+            return &state.original;
+        }
+        &self.app.session
+    }
+
+    fn retire_epoch(&mut self, epoch: u64) {
+        self.retired_epochs.insert(epoch);
+        if self.active_epoch == Some(epoch) {
+            self.active_epoch = None;
+            self.field_revisions.clear();
+        }
+    }
+
+    fn sync_epoch_tracking(&mut self) {
+        let current = self.app.dialog.as_ref().map(|d| d.opened);
+        if current != self.active_epoch {
+            if let Some(prev) = self.active_epoch {
+                self.retired_epochs.insert(prev);
+            }
+            self.active_epoch = current;
+            self.field_revisions.clear();
+        }
+    }
+
+    fn handle_open_tool(&mut self, command: &str) -> IntentOutcome {
+        if self.app.applying.is_some() {
+            return IntentOutcome::Refused { code: RefusalCode::Busy, message: "an apply operation is in progress".into() };
+        }
+        if let Some(prev) = self.app.dialog.as_ref().map(|d| d.opened) {
+            self.retire_epoch(prev);
+        }
+        self.app.start(command);
+        self.sync_epoch_tracking();
+        if self.app.dialog.is_none() {
+            return IntentOutcome::Refused {
+                code: RefusalCode::UnsupportedTool,
+                message: format!("command `{command}` did not open an interactive tool dialog"),
+            };
+        }
+        match self.describe_open_tool() {
+            ToolPresentation::Supported { .. } => IntentOutcome::Updated,
+            ToolPresentation::Unsupported { reason, .. } => IntentOutcome::Refused { code: RefusalCode::UnsupportedTool, message: reason },
+            ToolPresentation::None => {
+                IntentOutcome::Refused { code: RefusalCode::NoActiveTool, message: format!("command `{command}` did not leave an active dialog") }
+            }
+        }
+    }
+
+    fn handle_edit_feature(&mut self, feature_id: u64) -> IntentOutcome {
+        if self.app.applying.is_some() {
+            return IntentOutcome::Refused { code: RefusalCode::Busy, message: "an apply operation is in progress".into() };
+        }
+        if self.app.session.doc.feature(feature_id).is_none() {
+            return IntentOutcome::Refused { code: RefusalCode::UnknownFeature, message: format!("no timeline feature with id {feature_id}") };
+        }
+        if let Some(prev) = self.app.dialog.as_ref().map(|d| d.opened) {
+            self.retire_epoch(prev);
+        }
+        self.app.edit_feature(feature_id);
+        self.sync_epoch_tracking();
+        if self.app.dialog.is_none() {
+            return IntentOutcome::Refused {
+                code: RefusalCode::UnsupportedTool,
+                message: format!("feature {feature_id} did not open a dialog editor"),
+            };
+        }
+        match self.describe_open_tool() {
+            ToolPresentation::Supported { .. } => IntentOutcome::Updated,
+            ToolPresentation::Unsupported { reason, .. } => IntentOutcome::Refused { code: RefusalCode::UnsupportedTool, message: reason },
+            ToolPresentation::None => {
+                IntentOutcome::Refused { code: RefusalCode::NoActiveTool, message: format!("feature {feature_id} did not open a dialog editor") }
+            }
+        }
+    }
+
+    fn handle_history(&mut self, command: &str, empty_code: RefusalCode) -> IntentOutcome {
+        if self.app.dialog.is_some() || self.app.applying.is_some() {
+            return IntentOutcome::Refused {
+                code: RefusalCode::Busy,
+                message: "finish_or_cancel_tool: apply or cancel the active tool before undo/redo".into(),
+            };
+        }
+        match self.app.run(command, json!({})) {
+            Ok(_) => IntentOutcome::Applied,
+            Err(message) => IntentOutcome::Refused { code: empty_code, message },
+        }
+    }
+
+    fn handle_tick(&mut self) -> IntentOutcome {
+        let prev_epoch = self.app.dialog.as_ref().map(|d| d.opened);
+        let Some(outcome) = dialogs::step_open_dialog(&mut self.app, DialogStepInput::default()) else {
+            self.sync_epoch_tracking();
+            return IntentOutcome::Updated;
+        };
+        if self.app.dialog.is_none()
+            && let Some(epoch) = prev_epoch
+        {
+            self.retire_epoch(epoch);
+        }
+        self.sync_epoch_tracking();
+        if outcome.applied {
+            IntentOutcome::Applied
+        } else if outcome.applying {
+            IntentOutcome::Pending
+        } else if let Some(message) = outcome.refused_error {
+            IntentOutcome::Refused { code: RefusalCode::ApplyRefused, message }
+        } else if outcome.cancelled {
+            IntentOutcome::Cancelled
+        } else {
+            IntentOutcome::Updated
+        }
+    }
+
+    fn handle_ui_intent(&mut self, intent: Intent) -> IntentOutcome {
+        self.sync_epoch_tracking();
+        let Some(current_epoch) = self.app.dialog.as_ref().map(|d| d.opened) else {
+            let code = if intent.instance.module == TOOL_PANEL_MODULE && self.retired_epochs.contains(&intent.instance.instance) {
+                RefusalCode::StaleToolEpoch
+            } else {
+                RefusalCode::NoActiveTool
+            };
+            return IntentOutcome::Refused {
+                code,
+                message: format!("no active tool for intent `{}` (epoch {})", intent.node, intent.instance.instance),
+            };
+        };
+        if intent.instance.module != TOOL_PANEL_MODULE || intent.instance.instance != current_epoch {
+            return IntentOutcome::Refused {
+                code: RefusalCode::StaleToolEpoch,
+                message: format!(
+                    "stale tool epoch `{}:{}` (active `{TOOL_PANEL_MODULE}:{current_epoch}`)",
+                    intent.instance.module, intent.instance.instance
+                ),
+            };
+        }
+
+        if intent.node.as_str() == CANCEL_NODE_PATH {
+            if !matches!(intent.act, Act::Activate) {
+                return IntentOutcome::Refused { code: RefusalCode::InvalidValue, message: "Cancel action expects Activate".into() };
+            }
+            self.retire_epoch(current_epoch);
+            let _ = dialogs::step_open_dialog(&mut self.app, DialogStepInput { cancel: true, ..Default::default() });
+            self.sync_epoch_tracking();
+            return IntentOutcome::Cancelled;
+        }
+
+        if intent.node.as_str() == OK_NODE_PATH {
+            if !matches!(intent.act, Act::Activate) {
+                return IntentOutcome::Refused { code: RefusalCode::InvalidValue, message: "OK action expects Activate".into() };
+            }
+            if self.app.applying.is_some() {
+                return IntentOutcome::Refused { code: RefusalCode::Busy, message: "apply is already in progress".into() };
+            }
+            if let ToolPresentation::Unsupported { reason, .. } = self.describe_open_tool() {
+                return IntentOutcome::Refused { code: RefusalCode::UnsupportedTool, message: reason };
+            }
+            let Some(outcome) = dialogs::step_open_dialog(&mut self.app, DialogStepInput { ok: true, ..Default::default() }) else {
+                return IntentOutcome::Refused { code: RefusalCode::NoActiveTool, message: "tool closed before apply".into() };
+            };
+            if self.app.dialog.is_none() {
+                self.retire_epoch(current_epoch);
+            }
+            self.sync_epoch_tracking();
+            return if outcome.applied {
+                IntentOutcome::Applied
+            } else if outcome.applying {
+                IntentOutcome::Pending
+            } else if let Some(message) = outcome.refused_error {
+                IntentOutcome::Refused { code: RefusalCode::ApplyRefused, message }
+            } else {
+                IntentOutcome::Updated
+            };
+        }
+
+        if self.app.applying.is_some() {
+            return IntentOutcome::Refused { code: RefusalCode::Busy, message: "cannot edit fields while apply is computing".into() };
+        }
+
+        let Some(mut d) = self.app.dialog.take() else {
+            return IntentOutcome::Refused { code: RefusalCode::NoActiveTool, message: "no active tool".into() };
+        };
+        dialogs::targets::sync(&self.app.session, &mut d);
+        d.sync_thread(&self.app.session);
+        d.sync_material(&self.app.session);
+
+        let result = match OwnedToolBody::new(Some(intent), &mut self.field_revisions) {
+            Ok(mut body) => {
+                let _ = dialogs::tool_body::describe(&mut self.app, &mut d, &mut body);
+                if let Some(reason) = body.unsupported {
+                    IntentOutcome::Refused { code: RefusalCode::UnsupportedTool, message: reason }
+                } else {
+                    match body.bind_result {
+                        IntentBindResult::Consumed => {
+                            dialogs::targets::sync(&self.app.session, &mut d);
+                            let _ = dialogs::refresh_refusal(&self.app, &mut d);
+                            IntentOutcome::Updated
+                        }
+                        IntentBindResult::Refused(code, message) => IntentOutcome::Refused { code, message },
+                        IntentBindResult::Unmatched => IntentOutcome::Refused {
+                            code: RefusalCode::UnknownControl,
+                            message: "no matching control in active tool snapshot".into(),
+                        },
+                    }
+                }
+            }
+            Err(message) => IntentOutcome::Refused { code: RefusalCode::UnsupportedTool, message },
+        };
+        self.app.dialog = Some(d);
+        result
+    }
+
+    fn describe_open_tool(&mut self) -> ToolPresentation {
+        self.sync_epoch_tracking();
+        let Some(mut d) = self.app.dialog.take() else {
+            return ToolPresentation::None;
+        };
+        dialogs::targets::sync(&self.app.session, &mut d);
+        d.sync_thread(&self.app.session);
+        d.sync_material(&self.app.session);
+        let _ = dialogs::refresh_refusal(&self.app, &mut d);
+
+        let command = dialogs::dialog_command_id(&d.kind).unwrap_or("tool").to_owned();
+        let title = dialogs::dialog_heading(&d);
+        let (raw_ok, close_label) = dialogs::action_labels(&d.kind);
+        let ok_label =
+            if d.editing.is_none() && !d.extra.contains_key("pattern") && dialogs::dialog_repeatable(&d) && raw_ok == "OK" { "OK" } else { raw_ok };
+        let instance = InstanceEpoch { module: TOOL_PANEL_MODULE.into(), instance: d.opened };
+        let applying = self.app.applying.is_some();
+        let error = d.error.clone();
+
+        let presentation = match OwnedToolBody::new(None, &mut self.field_revisions) {
+            Ok(mut body) => {
+                let _ = dialogs::tool_body::describe(&mut self.app, &mut d, &mut body);
+                match body.finish_described(title, instance, ok_label, close_label, applying, error.as_deref()) {
+                    Ok(described) => ToolPresentation::Supported { command, described: Box::new(described) },
+                    Err(reason) => ToolPresentation::Unsupported { command, reason },
+                }
+            }
+            Err(reason) => ToolPresentation::Unsupported { command, reason },
+        };
+        self.app.dialog = Some(d);
+        presentation
+    }
+
+    fn sync_scene_cache(&mut self) {
+        let editing_pinned = self.app.dialog.as_ref().is_some_and(|d| d.editing.is_some()) && self.app.editing_state.is_some();
+        let (revision, feature_count) = {
+            let session = self.committed_session();
+            (session.revision, session.doc.features.len())
+        };
+        let key = (revision, usize::from(editing_pinned));
+        if self.cached_scene_key == Some(key) {
+            return;
+        }
+
+        let (inspect_value, world) = if editing_pinned {
+            let Some(state) = self.app.editing_state.as_ref() else {
+                return;
+            };
+            let mut copy = state.original.scratch();
+            let inspect = copy.execute("document.inspect", &json!({ "measure": true })).ok();
+            let world = state.original.world_state().ok();
+            (inspect, world)
+        } else {
+            let inspect = self.app.session.execute("document.inspect", &json!({ "measure": true })).ok();
+            let world = self.app.session.world_state().ok();
+            (inspect, world)
+        };
+
+        let mut volumes: BTreeMap<String, f64> = BTreeMap::new();
+        let mut bounds_min: Option<[f64; 3]> = None;
+        let mut bounds_max: Option<[f64; 3]> = None;
+        let mut total_volume_mm3 = 0.0;
+
+        if let Some(ref inspected) = inspect_value
+            && let Some(bodies) = inspected.get("bodies").and_then(Value::as_array)
+        {
+            for entry in bodies {
+                if entry.get("visible").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
+                if let (Some(name), Some(vol)) = (entry.get("name").and_then(Value::as_str), entry.get("volume_mm3").and_then(Value::as_f64))
+                    && vol.is_finite()
+                {
+                    volumes.insert(name.to_owned(), vol);
+                    total_volume_mm3 += vol;
+                }
+                if let Some(bbox) = entry.get("bbox")
+                    && let (Some(min), Some(max)) = (read_point3(bbox.get("min")), read_point3(bbox.get("max")))
+                {
+                    bounds_min = Some(match bounds_min {
+                        Some(cur) => [cur[0].min(min[0]), cur[1].min(min[1]), cur[2].min(min[2])],
+                        None => min,
+                    });
+                    bounds_max = Some(match bounds_max {
+                        Some(cur) => [cur[0].max(max[0]), cur[1].max(max[1]), cur[2].max(max[2])],
+                        None => max,
+                    });
+                }
+            }
+        }
+
+        let mut bodies = Vec::new();
+        if let Some(state) = world {
+            for body in &state.bodies {
+                if self.committed_session().doc.visibility.hidden_bodies.contains(&body.name) {
+                    continue;
+                }
+                // Zero-GPU CPU display meshing (`ModelBody::mesh`).
+                let mesh = (*body.mesh()).clone();
+                let closed = body.is_closed();
+                bodies.push(DisplayBody {
+                    name: body.name.clone(),
+                    mesh,
+                    color: DEFAULT_BODY_COLOR,
+                    closed,
+                    volume_mm3: volumes.get(&body.name).copied(),
+                });
+            }
+        }
+
+        self.scene_id = self.scene_id.saturating_add(1);
+        let scene = ScenePayload { scene_id: self.scene_id, bodies, bounds_min, bounds_max };
+        if scene.validate().is_ok() {
+            self.cached_scene = scene;
+            self.cached_total_volume_mm3 = total_volume_mm3;
+            self.cached_feature_count = feature_count;
+            self.cached_scene_key = Some(key);
+        }
+    }
+}
+
+fn read_point3(v: Option<&Value>) -> Option<[f64; 3]> {
+    let arr = v?.as_array()?;
+    let x = arr.first()?.as_f64()?;
+    let y = arr.get(1)?.as_f64()?;
+    let z = arr.get(2)?.as_f64()?;
+    (x.is_finite() && y.is_finite() && z.is_finite()).then_some([x, y, z])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cad_values::Vec3;
+    use solidcraft_ui_intent::form::{Field, Numeric};
+    use std::time::Duration;
+
+    fn find_node<'a>(node: &'a Node, id: &str) -> Option<&'a Node> {
+        if node.id.as_str() == id {
+            return Some(node);
+        }
+        let children: &[Node] = match &node.kind {
+            NodeKind::Group { children, .. }
+            | NodeKind::FocusScope { children }
+            | NodeKind::Modal { children, .. }
+            | NodeKind::ActionSet { children, .. }
+            | NodeKind::Menu { children, .. } => children,
+            _ => &[],
+        };
+        for child in children {
+            if let Some(found) = find_node(child, id) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn set_expr(controller: &mut HostedController, epoch: InstanceEpoch, field: &str, expr: &str) -> ProofIntentReply {
+        let node = field_node_id(&[], field).unwrap();
+        controller.handle_request(ProofIntentRequest {
+            snapshot_id: None,
+            action: ProofAction::UiIntent {
+                intent: Intent { node, instance: epoch, act: Act::Set(ValueData::Expression(expr.into())), phase: Phase::Commit },
+            },
+        })
+    }
+
+    fn activate(controller: &mut HostedController, epoch: InstanceEpoch, path: &str) -> ProofIntentReply {
+        controller.handle_request(ProofIntentRequest {
+            snapshot_id: None,
+            action: ProofAction::UiIntent {
+                intent: Intent { node: NodeId::new(path).unwrap(), instance: epoch, act: Act::Activate, phase: Phase::Commit },
+            },
+        })
+    }
+
+    #[test]
+    fn hosted_constructor_avoids_render_worker_and_ambient_forms_env() {
+        let controller = HostedController::new(Session::default(), HostedConfig::default());
+        assert!(!controller.app().has_render_job_host(), "hosted controller must not spawn a render job host");
+        assert!(!controller.app().forms_prototype_active(), "hosted controller must not activate forms prototype");
+        assert!(controller.app().apply_off_thread.is_none(), "default hosted config keeps apply_off_thread explicit");
+    }
+
+    #[test]
+    fn box_owned_roundtrip_invalid_draft_apply_edit_cancel_stale_epoch_undo_and_cpu_mesh() {
+        let mut controller = HostedController::new(Session::default(), HostedConfig::default());
+
+        // 1. Open real Box tool and inspect owned ui-intent description.
+        let opened =
+            controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::OpenTool { command: "solid.box".into() } });
+        assert_eq!(opened.outcome, IntentOutcome::Updated);
+        let ToolPresentation::Supported { command, described } = &opened.snapshot.tool else {
+            panic!("expected Supported Box presentation, got {:?}", opened.snapshot.tool);
+        };
+        assert_eq!(command, "solid.box");
+        let epoch1 = described.instance.clone();
+        assert!(find_node(&described.root, "tool_panel/fields/length").is_some());
+        assert!(find_node(&described.root, "tool_panel/fields/width").is_some());
+        assert!(find_node(&described.root, "tool_panel/fields/height").is_some());
+        assert!(find_node(&described.root, "tool_panel/fields/pr_place").is_some());
+        assert!(find_node(&described.root, "tool_panel/fields/pr_op").is_some());
+        assert!(find_node(&described.root, "tool_panel/picks/role_0/summary").is_some());
+        let Some(Node { kind: NodeKind::Action(pick_action), .. }) = find_node(&described.root, "tool_panel/picks/role_0/pick") else {
+            panic!("expected disabled pick action for Point role");
+        };
+        assert!(matches!(pick_action.availability, Availability::Disabled(_)));
+        assert!(find_node(&described.root, "tool_panel/picks/role_0/clear").is_none(), "empty Point role has no Clear button");
+
+        // 2. Set length=20, width=10, and an invalid intermediate height="20 +".
+        let rev_before = opened.snapshot.document_revision;
+        assert_eq!(set_expr(&mut controller, epoch1.clone(), "length", "20").outcome, IntentOutcome::Updated);
+        assert_eq!(set_expr(&mut controller, epoch1.clone(), "width", "10").outcome, IntentOutcome::Updated);
+        let invalid_edit = set_expr(&mut controller, epoch1.clone(), "height", "20 +");
+        assert_eq!(invalid_edit.outcome, IntentOutcome::Updated);
+        // Invalid draft text must remain editable in the described form.
+        if let ToolPresentation::Supported { described, .. } = &invalid_edit.snapshot.tool {
+            let Some(Node { kind: NodeKind::Value(v), .. }) = find_node(&described.root, "tool_panel/fields/height") else {
+                panic!("missing height field");
+            };
+            assert_eq!(v.value, ValueData::Expression("20 +".into()));
+        } else {
+            panic!("expected Supported presentation");
+        }
+        // Canonical Apply refuses without mutating committed document revision or bodies.
+        let refused = activate(&mut controller, epoch1.clone(), OK_NODE_PATH);
+        assert!(matches!(refused.outcome, IntentOutcome::Refused { code: RefusalCode::ApplyRefused, .. }), "{:?}", refused.outcome);
+        assert_eq!(refused.snapshot.document_revision, rev_before);
+        assert_eq!(refused.snapshot.body_count, 0);
+        assert!(refused.snapshot.error.is_some());
+        // Draft text stays intact after refusal so the user can fix it.
+        if let ToolPresentation::Supported { described, .. } = &refused.snapshot.tool {
+            let Some(Node { kind: NodeKind::Value(v), .. }) = find_node(&described.root, "tool_panel/fields/height") else {
+                panic!("missing height field after refusal");
+            };
+            assert_eq!(v.value, ValueData::Expression("20 +".into()));
+        } else {
+            panic!("dialog must stay open after refusal");
+        }
+
+        // 3. Fix height to "5" and Apply -> 20 x 10 x 5 mm = 1,000 mm^3 + CPU mesh!
+        let fixed = set_expr(&mut controller, epoch1.clone(), "height", "5");
+        assert_eq!(fixed.outcome, IntentOutcome::Updated);
+        let applied = activate(&mut controller, epoch1.clone(), OK_NODE_PATH);
+        assert_eq!(applied.outcome, IntentOutcome::Applied);
+        assert!(matches!(applied.snapshot.tool, ToolPresentation::None));
+        assert_eq!(applied.snapshot.body_count, 1);
+        assert!((applied.snapshot.total_volume_mm3 - 1000.0).abs() < 1e-3, "got {}", applied.snapshot.total_volume_mm3);
+        assert_eq!(applied.snapshot.scene.bodies.len(), 1);
+        assert!(!applied.snapshot.scene.bodies[0].mesh.triangles.is_empty());
+        assert_eq!(applied.snapshot.scene.bounds_min, Some([0.0, 0.0, 0.0]));
+        assert_eq!(applied.snapshot.scene.bounds_max, Some([20.0, 10.0, 5.0]));
+        applied.snapshot.scene.validate().unwrap();
+
+        // 4. Stale intent from the closed/completed Box epoch is rejected.
+        let stale_after_apply = set_expr(&mut controller, epoch1, "height", "99");
+        assert!(
+            matches!(stale_after_apply.outcome, IntentOutcome::Refused { code: RefusalCode::StaleToolEpoch, .. }),
+            "{:?}",
+            stale_after_apply.outcome
+        );
+
+        // 5. Reopen Box1 for edit, change height to "10", Apply -> 2,000 mm^3!
+        let feature_id = controller.app().session.doc.features[0].id;
+        let reopen = controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::EditFeature { feature_id } });
+        assert_eq!(reopen.outcome, IntentOutcome::Updated);
+        let ToolPresentation::Supported { described: edit_desc, .. } = &reopen.snapshot.tool else {
+            panic!("expected Supported edit presentation");
+        };
+        // While editing, committed scene remains 1,000 mm^3 (not wiped by rolled-back marker).
+        assert_eq!(reopen.snapshot.body_count, 1);
+        assert!((reopen.snapshot.total_volume_mm3 - 1000.0).abs() < 1e-3);
+        let epoch2 = edit_desc.instance.clone();
+        assert_eq!(set_expr(&mut controller, epoch2.clone(), "height", "10").outcome, IntentOutcome::Updated);
+        let edited = activate(&mut controller, epoch2, OK_NODE_PATH);
+        assert_eq!(edited.outcome, IntentOutcome::Applied);
+        assert!((edited.snapshot.total_volume_mm3 - 2000.0).abs() < 1e-3, "got {}", edited.snapshot.total_volume_mm3);
+        assert_eq!(edited.snapshot.scene.bounds_max, Some([20.0, 10.0, 10.0]));
+
+        // 6. Reopen Box1 again, change height to "40", then Cancel -> stays 2,000 mm^3 and rejects cancelled epoch!
+        let reopen2 = controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::EditFeature { feature_id } });
+        let ToolPresentation::Supported { described: cancel_desc, .. } = &reopen2.snapshot.tool else {
+            panic!("expected Supported presentation");
+        };
+        let epoch3 = cancel_desc.instance.clone();
+        assert_eq!(set_expr(&mut controller, epoch3.clone(), "height", "40").outcome, IntentOutcome::Updated);
+        // Undo is refused while a tool draft is open (C06).
+        let undo_blocked = controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::Undo });
+        assert!(matches!(undo_blocked.outcome, IntentOutcome::Refused { code: RefusalCode::Busy, .. }));
+        let cancelled = activate(&mut controller, epoch3.clone(), CANCEL_NODE_PATH);
+        assert_eq!(cancelled.outcome, IntentOutcome::Cancelled);
+        assert!(matches!(cancelled.snapshot.tool, ToolPresentation::None));
+        assert!((cancelled.snapshot.total_volume_mm3 - 2000.0).abs() < 1e-3);
+
+        // Late intent targeting the cancelled tool's epoch must be explicitly refused.
+        let late_cancelled = activate(&mut controller, epoch3, OK_NODE_PATH);
+        assert!(matches!(late_cancelled.outcome, IntentOutcome::Refused { code: RefusalCode::StaleToolEpoch, .. }), "{:?}", late_cancelled.outcome);
+
+        // 7. Undo restores 1,000 mm^3; Redo restores 2,000 mm^3.
+        let undone = controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::Undo });
+        assert_eq!(undone.outcome, IntentOutcome::Applied);
+        assert!((undone.snapshot.total_volume_mm3 - 1000.0).abs() < 1e-3);
+        assert_eq!(undone.snapshot.scene.bounds_max, Some([20.0, 10.0, 5.0]));
+
+        let redone = controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::Redo });
+        assert_eq!(redone.outcome, IntentOutcome::Applied);
+        assert!((redone.snapshot.total_volume_mm3 - 2000.0).abs() < 1e-3);
+        assert_eq!(redone.snapshot.scene.bounds_max, Some([20.0, 10.0, 10.0]));
+    }
+
+    #[test]
+    fn off_thread_apply_settles_through_hosted_tick_without_painted_frames() {
+        let mut controller =
+            HostedController::new(Session::default(), HostedConfig { apply_off_thread: Some(Duration::ZERO), import_cache_dir: None });
+        let opened =
+            controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::OpenTool { command: "solid.box".into() } });
+        let ToolPresentation::Supported { described, .. } = opened.snapshot.tool else {
+            panic!("expected Supported");
+        };
+        let epoch = described.instance;
+        assert_eq!(set_expr(&mut controller, epoch.clone(), "length", "20").outcome, IntentOutcome::Updated);
+        assert_eq!(set_expr(&mut controller, epoch.clone(), "width", "10").outcome, IntentOutcome::Updated);
+        assert_eq!(set_expr(&mut controller, epoch.clone(), "height", "5").outcome, IntentOutcome::Updated);
+
+        let submitted = activate(&mut controller, epoch, OK_NODE_PATH);
+        assert!(matches!(submitted.outcome, IntentOutcome::Pending | IntentOutcome::Applied));
+        let mut final_reply = submitted;
+        for _ in 0..200 {
+            if !final_reply.snapshot.applying {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            final_reply = controller.tick();
+        }
+        assert!(!final_reply.snapshot.applying, "off-thread apply must settle via hosted tick");
+        assert!(matches!(final_reply.snapshot.tool, ToolPresentation::None));
+        assert_eq!(final_reply.snapshot.body_count, 1);
+        assert!((final_reply.snapshot.total_volume_mm3 - 1000.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn point_clear_and_removable_position_preserve_distinct_native_semantics() {
+        let mut controller = HostedController::new(Session::default(), HostedConfig::default());
+        let opened =
+            controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::OpenTool { command: "solid.box".into() } });
+        let ToolPresentation::Supported { described, .. } = opened.snapshot.tool else {
+            panic!("expected Supported");
+        };
+        let epoch = described.instance;
+
+        // Exercise 1: native Point pick populates coordinates; Picks::clear clears the role without resetting coordinates.
+        {
+            let app = controller.app_mut();
+            let d = app.dialog.as_mut().unwrap();
+            let sel = Sel::Vertex { body: "RefBody".into(), point: Vec3::new(3.0, 4.0, 5.0) };
+            d.pick(&app.session, sel);
+        }
+        let with_pick = controller.snapshot();
+        let ToolPresentation::Supported { described: pick_desc, .. } = &with_pick.tool else {
+            panic!("expected Supported");
+        };
+        assert!(find_node(&pick_desc.root, "tool_panel/picks/role_0/clear").is_some());
+        let cleared = activate(&mut controller, epoch.clone(), "tool_panel/picks/role_0/clear");
+        assert_eq!(cleared.outcome, IntentOutcome::Updated);
+        assert!(controller.app().dialog.as_ref().unwrap().inputs[0].items.is_empty(), "Point role must be cleared");
+        assert_eq!(
+            controller.app().dialog.as_ref().unwrap().extra.get("corner"),
+            Some(&json!(["3 mm", "4 mm", "5 mm"])),
+            "Picks::clear must not reset placement coordinates"
+        );
+
+        // Exercise 2: preselected `at: Some(...)` emits Accessory::Removable("position"), and removing it clears `at` and reveals placement fields.
+        {
+            let d = controller.app_mut().dialog.as_mut().unwrap();
+            if let crate::dialogs::Kind::Primitive { at, .. } = &mut d.kind {
+                *at = Some((Vec3::new(10.0, 20.0, 30.0), None));
+            }
+        }
+        let with_at = controller.snapshot();
+        let ToolPresentation::Supported { described: at_desc, .. } = &with_at.tool else {
+            panic!("expected Supported");
+        };
+        assert!(find_node(&at_desc.root, "tool_panel/fields/position/remove").is_some());
+        assert!(find_node(&at_desc.root, "tool_panel/fields/pr_place").is_none(), "pr_place hidden while `at` is set");
+        let removed = activate(&mut controller, epoch, "tool_panel/fields/position/remove");
+        assert_eq!(removed.outcome, IntentOutcome::Updated);
+        let ToolPresentation::Supported { described: after_remove, .. } = &removed.snapshot.tool else {
+            panic!("expected Supported");
+        };
+        assert!(find_node(&after_remove.root, "tool_panel/fields/position/remove").is_none());
+        assert!(find_node(&after_remove.root, "tool_panel/fields/pr_place").is_some(), "removing position reveals placement fields");
+        if let crate::dialogs::Kind::Primitive { at, .. } = &controller.app().dialog.as_ref().unwrap().kind {
+            assert!(at.is_none());
+        } else {
+            panic!("expected Primitive box");
+        }
+    }
+
+    #[test]
+    fn unknown_control_variant_marks_tool_explicitly_unsupported() {
+        let mut angle = 45.0_f64;
+        let result = describe_fields_for_check([Field::numeric("unsupported_num", Numeric::Continuous("Angle", &mut angle, 0.0..=180.0))], 1, None);
+        assert!(result.is_err(), "unknown Numeric variant must make tool explicitly unsupported rather than silently disappearing");
+        let reason = result.unwrap_err();
+        assert!(reason.contains("unsupported Element::Numeric"), "got {reason}");
+    }
+
+    #[test]
+    fn ancestry_disambiguates_same_local_field_ids_and_consumes_intent_once() {
+        let mut outer_val = "10".to_owned();
+        let mut inner_val = "20".to_owned();
+        let mut clicked_count = 0usize;
+        let mut clicked = false;
+        let target_inner = field_node_id(&["group_a"], "size").unwrap();
+        let intent = Intent {
+            node: target_inner.clone(),
+            instance: InstanceEpoch { module: TOOL_PANEL_MODULE.into(), instance: 5 },
+            act: Act::Set(ValueData::Expression("33".into())),
+            phase: Phase::Commit,
+        };
+        let (described, consumed) = describe_fields_for_check(
+            [
+                Field::expr("size", "Outer Size", &mut outer_val, ""),
+                Field::section("group_a", "Group A", true, vec![Field::expr("size", "Inner Size", &mut inner_val, "")]),
+                Field::action("go", "Go", true, &mut clicked),
+            ],
+            5,
+            Some(intent),
+        )
+        .unwrap();
+        assert!(consumed);
+        assert_eq!(outer_val, "10", "sibling at root ancestry must stay untouched");
+        assert_eq!(inner_val, "33", "nested field under full ancestry must be updated");
+        assert!(find_node(&described.root, "tool_panel/fields/size").is_some());
+        assert!(find_node(&described.root, target_inner.as_str()).is_some());
+
+        // Single consumption: a matching action intent fires once across two sibling visits.
+        let action_intent = Intent {
+            node: field_node_id(&[], "go").unwrap(),
+            instance: InstanceEpoch { module: TOOL_PANEL_MODULE.into(), instance: 5 },
+            act: Act::Activate,
+            phase: Phase::Commit,
+        };
+        let mut revisions = BTreeMap::new();
+        let mut body = OwnedToolBody::new(Some(action_intent), &mut revisions).unwrap();
+        let mut c1 = false;
+        body.show([Field::action("go", "Go", true, &mut c1)]);
+        if c1 {
+            clicked_count += 1;
+        }
+        let mut c2 = false;
+        body.show([Field::action("go", "Go", true, &mut c2)]);
+        if c2 {
+            clicked_count += 1;
+        }
+        assert_eq!(clicked_count, 1, "each intent must be consumed at most once");
+    }
+
+    #[test]
+    fn dependent_fields_settle_on_placement_and_operation_changes() {
+        let mut controller = HostedController::new(Session::default(), HostedConfig::default());
+        let opened =
+            controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::OpenTool { command: "solid.box".into() } });
+        let ToolPresentation::Supported { described, .. } = opened.snapshot.tool else {
+            panic!("expected Supported");
+        };
+        let epoch = described.instance;
+        assert!(find_node(&described.root, &field_node_id(&[], "corner_X").unwrap().to_string()).is_some());
+        assert!(find_node(&described.root, &field_node_id(&[], "center_X").unwrap().to_string()).is_none());
+
+        // Switch Placement from Corner (opt_0) -> Center (opt_1).
+        let to_center = controller.handle_request(ProofIntentRequest {
+            snapshot_id: None,
+            action: ProofAction::UiIntent {
+                intent: Intent {
+                    node: field_node_id(&[], "pr_place").unwrap(),
+                    instance: epoch.clone(),
+                    act: Act::Set(ValueData::Choice(vec!["opt_1".into()])),
+                    phase: Phase::Commit,
+                },
+            },
+        });
+        assert_eq!(to_center.outcome, IntentOutcome::Updated);
+        let ToolPresentation::Supported { described: center_desc, .. } = &to_center.snapshot.tool else {
+            panic!("expected Supported");
+        };
+        assert!(find_node(&center_desc.root, &field_node_id(&[], "center_X").unwrap().to_string()).is_some());
+        assert!(find_node(&center_desc.root, &field_node_id(&[], "corner_X").unwrap().to_string()).is_none());
+
+        // Switch Operation from New Body (opt_0) -> New Component (opt_4), revealing component_name.
+        let to_component = controller.handle_request(ProofIntentRequest {
+            snapshot_id: None,
+            action: ProofAction::UiIntent {
+                intent: Intent {
+                    node: field_node_id(&[], "pr_op").unwrap(),
+                    instance: epoch,
+                    act: Act::Set(ValueData::Choice(vec!["opt_4".into()])),
+                    phase: Phase::Commit,
+                },
+            },
+        });
+        assert_eq!(to_component.outcome, IntentOutcome::Updated);
+        let ToolPresentation::Supported { described: comp_desc, .. } = &to_component.snapshot.tool else {
+            panic!("expected Supported");
+        };
+        assert!(find_node(&comp_desc.root, &field_node_id(&[], "component_name").unwrap().to_string()).is_some());
+    }
+
+    #[test]
+    fn real_dialog_with_unknown_control_variant_reports_unsupported_and_refuses_apply() {
+        let mut controller = HostedController::new(Session::default(), HostedConfig::default());
+        let opened =
+            controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::OpenTool { command: "solid.hole".into() } });
+        assert!(
+            matches!(opened.outcome, IntentOutcome::Refused { code: RefusalCode::UnsupportedTool, .. }),
+            "expected UnsupportedTool refusal for Hole dialog, got {:?}",
+            opened.outcome
+        );
+        assert!(
+            matches!(opened.snapshot.tool, ToolPresentation::Unsupported { ref command, .. } if command == "solid.hole"),
+            "expected ToolPresentation::Unsupported, got {:?}",
+            opened.snapshot.tool
+        );
+        let epoch = InstanceEpoch { module: TOOL_PANEL_MODULE.into(), instance: controller.app().dialog.as_ref().unwrap().opened };
+        let apply = activate(&mut controller, epoch.clone(), OK_NODE_PATH);
+        assert!(matches!(apply.outcome, IntentOutcome::Refused { code: RefusalCode::UnsupportedTool, .. }));
+        // Cancel still works cleanly on an unsupported dialog.
+        let cancelled = activate(&mut controller, epoch, CANCEL_NODE_PATH);
+        assert_eq!(cancelled.outcome, IntentOutcome::Cancelled);
+        assert!(matches!(cancelled.snapshot.tool, ToolPresentation::None));
+    }
+}

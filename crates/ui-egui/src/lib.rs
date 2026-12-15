@@ -297,6 +297,7 @@ mod file_picker;
 pub(crate) mod frame_watch;
 #[cfg(test)]
 mod history_off_thread_tests;
+pub mod hosted;
 mod move_preview;
 pub use file_load::running_summary as file_load_running_summary;
 pub use file_picker::{FilePickerFuture, FilesPickerFuture, OpenFilter};
@@ -726,6 +727,16 @@ impl Default for UiState {
             recent_colors: Vec::new(),
         }
     }
+}
+
+/// Explicit host configuration for running [`SolveApp`] without a desktop window, GPU device,
+/// or ambient desktop side effects (D02 / M0/T02).
+#[derive(Clone, Debug, Default)]
+pub struct HostedConfig {
+    /// Whether dialog apply runs on an off-thread worker (`Some(wait)`) or synchronously (`None`).
+    pub apply_off_thread: Option<std::time::Duration>,
+    /// Optional explicit import-cache directory; when `None`, no ambient temp directory is configured.
+    pub import_cache_dir: Option<std::path::PathBuf>,
 }
 
 /// Host services injected by the app so this crate stays portable.
@@ -1520,13 +1531,40 @@ impl SolveApp {
         theme::publish_tab(&self.ui.tab, self.session.active_sketch.is_some(), self.tool.is_some() || self.dialog.is_some(), ctx);
     }
 
-    pub fn new(mut session: Session, services: Services) -> Self {
+    pub fn new(session: Session, services: Services) -> Self {
+        Self::construct(session, services, None)
+    }
+
+    /// Construct a hosted controller without window/GPU initialization or ambient desktop effects.
+    ///
+    /// Preserves `Session`, `Dialog`, `ui_runtime`, and idempotent command/i18n/look tables while
+    /// omitting implicit render-worker startup (`CpuHost::for_platform`), ambient slicer temp
+    /// cleanup (`slicer_files::clean_old`), desktop window-thread marking (`mark_window_thread`),
+    /// unsupported `Services`, and ambient environment feature hooks (`SOLIDCRAFT_FORMS_PROTOTYPE`).
+    pub fn new_hosted(session: Session, config: HostedConfig) -> Self {
+        Self::construct(session, Services::default(), Some(config))
+    }
+
+    /// Whether a background render-image job host is attached to this controller.
+    pub fn has_render_job_host(&self) -> bool {
+        self.render_workspace.image_host.is_some()
+    }
+
+    /// Whether the experimental Forms prototype workspace is active on this controller.
+    pub fn forms_prototype_active(&self) -> bool {
+        self.session.forms_prototype.is_some()
+    }
+
+    fn construct(mut session: Session, services: Services, hosted: Option<HostedConfig>) -> Self {
+        let is_hosted = hosted.is_some();
         // The command families that live in crates of their own, before the first command lookup (every program and
         // test that opens a window comes through here; a second call does nothing).
         solidcraft_engine_app::install();
         session.model_focus = true;
-        // Long work asked for on this thread is left to workers ([`thickness_job`]).
-        solidcraft_engine::mark_window_thread();
+        if !is_hosted {
+            // Long work asked for on this thread is left to workers ([`thickness_job`]).
+            solidcraft_engine::mark_window_thread();
+        }
         // The app's catalogs, once per process; later calls find them installed.
         i18n::install();
         // The app's look (icons, glyphs and built-in theme files), likewise, before the first frame.
@@ -1535,19 +1573,33 @@ impl SolveApp {
         workspace::install_tabs();
         // The navigation slots stored bars are read against, likewise.
         navigation_slots::install();
-        #[cfg(test)]
-        solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-ui-test-imports-{}", std::process::id())));
-        #[cfg(test)]
-        let image_host = Some(solidcraft_engine::render::job::CpuHost::cooperative());
-        #[cfg(not(test))]
-        let image_host = solidcraft_engine::render::job::CpuHost::for_platform().map_err(|e| log::error!("render image host: {e}")).ok();
+        if let Some(ref config) = hosted {
+            if let Some(dir) = &config.import_cache_dir {
+                solidcraft_engine::use_import_cache_dir(dir.clone());
+            }
+        } else {
+            #[cfg(test)]
+            solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-ui-test-imports-{}", std::process::id())));
+        }
+        let image_host = if is_hosted {
+            None
+        } else {
+            #[cfg(test)]
+            let host = Some(solidcraft_engine::render::job::CpuHost::cooperative());
+            #[cfg(not(test))]
+            let host = solidcraft_engine::render::job::CpuHost::for_platform().map_err(|e| log::error!("render image host: {e}")).ok();
+            host
+        };
         if let Err(e) = session.set_render_job_host(image_host.clone()) {
             log::error!("render image host: {e}");
         }
         let mut render_workspace = render_workspace::State::default();
         render_workspace.image_host = image_host;
-        #[cfg(not(target_arch = "wasm32"))]
-        solidcraft_engine::slicer_files::clean_old();
+        if !is_hosted {
+            #[cfg(not(target_arch = "wasm32"))]
+            solidcraft_engine::slicer_files::clean_old();
+        }
+        let apply_off_thread = hosted.as_ref().and_then(|c| c.apply_off_thread);
         let tree = browser::TreeState::for_session(session.uid);
         let mut app = SolveApp {
             panel_runtime: None,
@@ -1663,7 +1715,7 @@ impl SolveApp {
             command_tab_before_start: None,
             timeline_playback: None,
             delete_check: None,
-            apply_off_thread: None,
+            apply_off_thread,
             read_answers: None,
             render_preparation: Default::default(),
             #[cfg(test)]
@@ -1809,8 +1861,10 @@ impl SolveApp {
             applied_ui_font: String::new(),
             applied_system_fonts: false,
         };
-        easyprint_ui::install(&mut app);
-        forms_prototype::startup(&mut app);
+        if !is_hosted {
+            easyprint_ui::install(&mut app);
+            forms_prototype::startup(&mut app);
+        }
         app
     }
 

@@ -1,0 +1,10 @@
+# Build with: trunk build --cargo-profile ci --public-url ./  (from apps/solidcraft-remote-web)
+[build]
+target = "index.html"
+dist = "../../dist/remote-web"
+public_url = "./"
+filehash = true
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8783

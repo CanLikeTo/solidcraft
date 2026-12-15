@@ -2248,7 +2248,7 @@ impl Dialog {
         Some(d)
     }
 
-    fn sync_material(&mut self, s: &Session) {
+    pub(crate) fn sync_material(&mut self, s: &Session) {
         let Kind::Material { index, editor } = &mut self.kind else { return };
         let bodies = self.inputs.first().map(|input| input.items.body_names()).unwrap_or_default();
         editor.sync_selection(&s.doc, &bodies, index);
@@ -2256,7 +2256,7 @@ impl Dialog {
 
     /// Resolve a newly selected face without replacing an authored size or changing the
     /// document. Clearing the face also clears a suggestion that no longer applies.
-    fn sync_thread(&mut self, s: &Session) {
+    pub(crate) fn sync_thread(&mut self, s: &Session) {
         let Kind::Thread { designation, suggested, of, options, side, .. } = &mut self.kind else { return };
         let picks = self.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
         // The side of the face picked, for the Class row, an authored size or not: worked out
@@ -4799,6 +4799,19 @@ fn press_pull_extrude(d: &Dialog) -> bool {
 
 /// The dialog's title: an extrude opened by Press Pull (the Q shortcut) says PRESS PULL, not
 /// EXTRUDE (#11705).
+pub(crate) fn dialog_repeatable(d: &Dialog) -> bool {
+    repeatable(d)
+}
+
+pub(crate) fn dialog_command_id(kind: &Kind) -> Option<&'static str> {
+    dense::command(kind)
+}
+
+pub(crate) fn dialog_heading(d: &Dialog) -> String {
+    let translated = tr(title_of(d));
+    if d.editing.is_some() { tr!("dialog.edit_title", title = translated) } else { translated.to_string() }
+}
+
 fn title_of(d: &Dialog) -> &'static str {
     if press_pull_extrude(d) { "PRESS PULL" } else { title(&d.kind) }
 }
@@ -7296,17 +7309,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // or on the canvas, which the viewport applied earlier this frame), a pick or the design (a
     // parameter the inputs use) changes, it gives way to what the inputs make now: their own
     // error, or nothing and the live preview. `built`: whether they make commands, for OK below.
-    let mut built = None;
-    if d.error.is_some()
-        && let Some(was) = &d.refused
-    {
-        let now = Refused::now(app, &d);
-        built = Some(now.commands.is_ok());
-        if now != *was {
-            d.error = now.commands.as_ref().err().cloned();
-            d.refused = d.error.is_some().then_some(now);
-        }
-    }
+    let built = refresh_refusal(app, &mut d);
     let t = Tokens::get();
     let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
     let placement = crate::shell::editor_space(app, vp);
@@ -7336,9 +7339,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
     let mut keep = true;
     let mut ok = false;
-    let mut applied = false;
     let mut apply_again = app.applying.is_some() && d.repeat_after_apply;
-    let mut adopted = false;
     let mut cancel = false;
     let mut enter = false;
     let mut value_fields = Vec::new();
@@ -7723,6 +7724,74 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             Err(error) => d.refuse(app, error),
         }
     }
+    let outcome = step_dialog_lifecycle(app, d, DialogStepInput { ok, apply_again, cancel, keep, then_start, respect_drawn_quality: true });
+    if outcome.needs_repaint {
+        ctx.request_repaint();
+    }
+}
+
+/// Clear a recorded OK refusal once the dialog inputs or referenced design state change.
+/// Returns `Some(true)` if the recomputed commands succeed, `Some(false)` if they fail, or
+/// `None` when no recorded refusal was active.
+pub(crate) fn refresh_refusal(app: &SolveApp, d: &mut Dialog) -> Option<bool> {
+    let was = d.refused.as_ref().filter(|_| d.error.is_some())?;
+    let now = Refused::now(app, d);
+    let ok = now.commands.is_ok();
+    if now != *was {
+        d.error = now.commands.as_ref().err().cloned();
+        d.refused = d.error.is_some().then_some(now);
+    }
+    Some(ok)
+}
+
+/// Inputs driving one step of the shared dialog completion and tick lifecycle.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DialogStepInput {
+    pub(crate) ok: bool,
+    pub(crate) apply_again: bool,
+    pub(crate) cancel: bool,
+    pub(crate) keep: bool,
+    pub(crate) then_start: Option<&'static str>,
+    /// Desktop frames hold adoption until the viewport's drawn display quality matches the
+    /// preference; hosted mode has no drawn desktop viewport and adopts immediately.
+    pub(crate) respect_drawn_quality: bool,
+}
+
+impl Default for DialogStepInput {
+    fn default() -> Self {
+        Self { ok: false, apply_again: false, cancel: false, keep: true, then_start: None, respect_drawn_quality: false }
+    }
+}
+
+/// Observable outcome of one [`step_dialog_lifecycle`] invocation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DialogStepOutcome {
+    pub(crate) applied: bool,
+    pub(crate) cancelled: bool,
+    pub(crate) applying: bool,
+    pub(crate) refused_error: Option<String>,
+    pub(crate) needs_repaint: bool,
+}
+
+/// Drive the active dialog (if any) through the shared completion and tick helper without
+/// requiring a painted egui frame.
+pub(crate) fn step_open_dialog(app: &mut SolveApp, input: DialogStepInput) -> Option<DialogStepOutcome> {
+    let mut d = app.dialog.take()?;
+    targets::sync(&app.session, &mut d);
+    d.sync_thread(&app.session);
+    d.sync_material(&app.session);
+    let _ = refresh_refusal(app, &mut d);
+    let apply_again = input.apply_again || (app.applying.is_some() && d.repeat_after_apply);
+    Some(step_dialog_lifecycle(app, d, DialogStepInput { apply_again, ..input }))
+}
+
+/// Shared completion, off-thread adoption, repeat, remember and cancel lifecycle used by both
+/// desktop [`show`] and the hosted controller (D02 / M0/T02).
+pub(crate) fn step_dialog_lifecycle(app: &mut SolveApp, mut d: Dialog, input: DialogStepInput) -> DialogStepOutcome {
+    let DialogStepInput { ok, mut apply_again, mut cancel, keep, then_start, respect_drawn_quality } = input;
+    let mut applied = false;
+    let mut adopted = false;
+    let mut needs_repaint = false;
     cancel |= !keep;
     // A Mirror whose preview has not set its operation yet sets it now (#17377).
     if ok && !cancel {
@@ -7768,12 +7837,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // this window set up this frame, never the process-wide level, which another window in the
     // process can set at any time (each test's window does, every frame).
     #[cfg(test)]
-    another_window_sets_quality();
-    let finished = if finished.is_some() && crate::prefs::drawn_quality(app) != display_quality(app) {
+    if respect_drawn_quality {
+        another_window_sets_quality();
+    }
+    let finished = if respect_drawn_quality && finished.is_some() && crate::prefs::drawn_quality(app) != display_quality(app) {
         if let Some(job) = app.applying.as_mut() {
             job.ready = finished;
         }
-        ctx.request_repaint();
+        needs_repaint = true;
         None
     } else {
         finished
@@ -7891,6 +7962,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::EndPlate(k) => crate::end_plate_canvas::split_due(k, applied, app.applying.is_some()),
         _ => None,
     };
+    let refused_error = if !applied { d.error.clone() } else { None };
+    let cancelled = cancel && !applied;
     if keep && !cancel {
         // The canvas follows Edit Text's fields.
         if let Kind::Text(k) = &mut d.kind
@@ -7916,6 +7989,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(split) = split {
         crate::end_plate_canvas::split(app, split);
     }
+    DialogStepOutcome { applied, cancelled, applying: app.applying.is_some(), refused_error, needs_repaint }
 }
 
 /// The values retained after a command succeeds; selection-dependent values are refreshed.
@@ -17368,5 +17442,86 @@ mod fillet_chain_pick_tests {
             let created = &h.app.session.doc.features.last().unwrap().kind;
             assert_eq!(matches!(created, FeatureKind::Chamfer { .. }), expect_chamfer, "{command}: {created:?}");
         }
+    }
+
+    #[test]
+    fn desktop_box_dialog_apply_edit_cancel_and_history_preserve_analytic_results() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("document.units", json!({"units": "mm"})).unwrap();
+
+        // 1. Open the real Box dialog, enter 20 x 10 x 5 mm, and Apply through dialogs::show -> step_dialog_lifecycle.
+        h.step(&json!({"start": "solid.box"})).unwrap();
+        h.frames(2);
+        {
+            let d = h.app.dialog.as_mut().expect("Box dialog must open");
+            let Kind::Primitive { cmd: "solid.box", fields, .. } = &mut d.kind else {
+                panic!("expected Box dialog");
+            };
+            for (k, v) in fields.iter_mut() {
+                match *k {
+                    "length" => *v = "20".into(),
+                    "width" => *v = "10".into(),
+                    "height" => *v = "5".into(),
+                    _ => {}
+                }
+            }
+        }
+        h.frames(1);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(3);
+        assert!(h.app.dialog.is_none(), "Box dialog must close after Apply");
+        h.step(&json!({"expect": {"bodies": 1, "volume": 1000.0, "features": 1, "errors": 0}})).unwrap();
+
+        // 2. Reopen the Box feature, change height to 10 mm, and Apply through dialogs::show.
+        let feature_id = h.app.session.doc.features[0].id;
+        h.app.edit_feature(feature_id);
+        h.frames(2);
+        {
+            let d = h.app.dialog.as_mut().expect("Box edit dialog must open");
+            assert_eq!(d.editing.map(|(id, _)| id), Some(feature_id));
+            let Kind::Primitive { cmd: "solid.box", fields, .. } = &mut d.kind else {
+                panic!("expected Box edit dialog");
+            };
+            for (k, v) in fields.iter_mut() {
+                if *k == "height" {
+                    *v = "10".into();
+                }
+            }
+        }
+        h.frames(1);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(3);
+        assert!(h.app.dialog.is_none(), "Box edit dialog must close after Apply");
+        h.step(&json!({"expect": {"bodies": 1, "volume": 2000.0, "features": 1, "errors": 0}})).unwrap();
+
+        // 3. Reopen the Box feature again, change height to 50 mm, then Cancel via Escape.
+        h.app.edit_feature(feature_id);
+        h.frames(2);
+        {
+            let d = h.app.dialog.as_mut().expect("Box edit dialog must reopen");
+            let Kind::Primitive { cmd: "solid.box", fields, .. } = &mut d.kind else {
+                panic!("expected Box edit dialog");
+            };
+            for (k, v) in fields.iter_mut() {
+                if *k == "height" {
+                    *v = "50".into();
+                }
+            }
+        }
+        h.frames(1);
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(3);
+        assert!(h.app.dialog.is_none(), "Box edit dialog must close after Cancel");
+        assert_eq!(h.app.session.doc.marker, None, "Cancel must restore timeline marker");
+        h.step(&json!({"expect": {"bodies": 1, "volume": 2000.0, "features": 1, "errors": 0}})).unwrap();
+
+        // 4. Verify Undo restores 1,000 mm^3 and Redo restores 2,000 mm^3.
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(2);
+        h.step(&json!({"expect": {"bodies": 1, "volume": 1000.0, "features": 1, "errors": 0}})).unwrap();
+        h.app.run("edit.redo", json!({})).unwrap();
+        h.frames(2);
+        h.step(&json!({"expect": {"bodies": 1, "volume": 2000.0, "features": 1, "errors": 0}})).unwrap();
     }
 }

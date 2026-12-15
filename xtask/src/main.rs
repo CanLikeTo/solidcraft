@@ -787,11 +787,62 @@ fn cmd_oracle(cli: Option<&str>) -> Result<(), String> {
 }
 
 /// Never break wasm: every layered crate (everything below the apps) and the web app must
-/// build for the browser.
+/// build for the browser, and the thin remote browser host must exclude native engine/kernel crates (D02).
 fn cmd_wasm() -> Result<(), String> {
+    remote_web_closure_check()?;
     let (c, n) = wasm_check()?;
     run(c, &format!("cargo check --target wasm32-unknown-unknown ({n} crates)"))?;
     println!("wasm: {n} crates build for wasm32-unknown-unknown");
+    Ok(())
+}
+
+/// D02 dependency-closure guard: verify that `solidcraft-remote-web` built for
+/// `wasm32-unknown-unknown` excludes `solidcraft-ui-egui`, `solidcraft-engine`, `solidcraft-doc`,
+/// `solidcraft-sketch`, `solidcraft-kernel`, and `solidcore` modelling/evaluation crates.
+fn remote_web_closure_check() -> Result<(), String> {
+    const FORBIDDEN: &[&str] = &[
+        "craft-plugin-wasm",
+        "craft-script",
+        "solidcore",
+        "solidcore-cadir",
+        "solidcore-convert",
+        "solidcore-kernel",
+        "solidcore-ops",
+        "solidcore-record",
+        "solidcore-step",
+        "solidcore-tess",
+        "solidcraft-doc",
+        "solidcraft-engine",
+        "solidcraft-engine-app",
+        "solidcraft-engine-cam",
+        "solidcraft-io",
+        "solidcraft-kernel",
+        "solidcraft-kernel-api",
+        "solidcraft-kernel-services",
+        "solidcraft-kernel-solidcore",
+        "solidcraft-sketch",
+        "solidcraft-smlib",
+        "solidcraft-ui-egui",
+    ];
+    let out = cargo()
+        .args(["tree", "--target", "wasm32-unknown-unknown", "--prefix", "none", "--edges", "normal", "-p", "solidcraft-remote-web"])
+        .output()
+        .map_err(|e| format!("cargo tree failed to start: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("cargo tree for solidcraft-remote-web failed:\n{}", String::from_utf8_lossy(&out.stderr)));
+    }
+    let tree = String::from_utf8_lossy(&out.stdout);
+    let mut violations = Vec::new();
+    for line in tree.lines() {
+        let Some(pkg) = line.split_whitespace().next() else { continue };
+        if FORBIDDEN.contains(&pkg) && !violations.contains(&pkg.to_owned()) {
+            violations.push(pkg.to_owned());
+        }
+    }
+    if !violations.is_empty() {
+        return Err(format!("solidcraft-remote-web violates D02 by linking forbidden wasm32 crates: {}", violations.join(", ")));
+    }
+    println!("wasm: solidcraft-remote-web wasm32-unknown-unknown closure verified engine-free (D02)");
     Ok(())
 }
 
@@ -805,6 +856,7 @@ fn wasm_check() -> Result<(Command, usize), String> {
         .map(|c| c.name.clone())
         .collect();
     set.push("solidcraft-web".into());
+    set.push("solidcraft-remote-web".into());
     set.push("ui-kit-gallery".into());
     let mut c = cargo();
     c.args(["check", "--target", "wasm32-unknown-unknown", "--profile", "ci"]);

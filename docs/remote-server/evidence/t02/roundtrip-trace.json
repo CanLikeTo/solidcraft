@@ -1,0 +1,514 @@
+{
+  "arch": "aarch64",
+  "site_dir": "/workspace/dist/remote-web",
+  "bundle_files": {
+    "index.html": "sha256:605b31a10bc7b28f29b90171cc2ff4bf90db8caf04260c55dbe2e36e0bfd90f1 (1463 bytes)",
+    "solidcraft-remote-web-dffb209722b655d5.js": "sha256:0339b0fbe18062b5ae620c0c06eaecf6a2ccac196e39cecb31774cbeb0747164 (161994 bytes)",
+    "solidcraft-remote-web-dffb209722b655d5_bg.wasm": "sha256:8d9effd0633f0501094dfa7e08cffde4934d4945612d7ae868c50bc771ce8f82 (17147951 bytes)"
+  },
+  "chromium_version": "Chromium 156.0.8078.149 built on Debian GNU/Linux 12 (bookworm)",
+  "url": "http://127.0.0.1:38117/?webgl",
+  "gpu_adapter": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (LLVM 16.0.0) (0x0000C0DE)), SwiftShader driver)",
+  "gpu_backend": "Gl",
+  "gpu_device_type": "Cpu",
+  "viewport_pixel_diffs": {
+    "01_empty_vs_03_20x10x5": 179789,
+    "03_20x10x5_vs_04_20x10x10": 95860,
+    "04_20x10x10_vs_05_undo": 95860
+  },
+  "screenshots": [
+    "01-box-open.png",
+    "02-invalid-draft-refused.png",
+    "03-box-applied-20x10x5.png",
+    "04-box-edited-20x10x10.png",
+    "05-after-undo-1000mm3.png"
+  ],
+  "trace": [
+    {
+      "seq": 1,
+      "endpoint": "GET /api/snapshot",
+      "action": null,
+      "outcome": null,
+      "snapshot_id": 1,
+      "document_revision": 1,
+      "scene_id": 1,
+      "body_count": 0,
+      "total_volume_mm3": 0.0,
+      "applying": false,
+      "tool_kind": "none",
+      "error": null
+    },
+    {
+      "seq": 2,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "open_tool",
+        "command": "solid.box"
+      },
+      "outcome": {
+        "status": "updated"
+      },
+      "snapshot_id": 2,
+      "document_revision": 1,
+      "scene_id": 1,
+      "body_count": 0,
+      "total_volume_mm3": 0.0,
+      "applying": false,
+      "tool_kind": "supported",
+      "error": null
+    },
+    {
+      "seq": 3,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "ui_intent",
+        "intent": {
+          "node": "tool_panel/fields/length",
+          "instance": {
+            "module": "tool_panel",
+            "instance": 3
+          },
+          "act": {
+            "set": {
+              "expression": "20"
+            }
+          },
+          "phase": "commit"
+        }
+      },
+      "outcome": {
+        "status": "updated"
+      },
+      "snapshot_id": 3,
+      "document_revision": 1,
+      "scene_id": 1,
+      "body_count": 0,
+      "total_volume_mm3": 0.0,
+      "applying": false,
+      "tool_kind": "supported",
+      "error": null
+    },
+    {
+      "seq": 4,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "ui_intent",
+        "intent": {
+          "node": "tool_panel/fields/width",
+          "instance": {
+            "module": "tool_panel",
+            "instance": 3
+          },
+          "act": {
+            "set": {
+              "expression": "10"
+            }
+          },
+          "phase": "commit"
+        }
+      },
+      "outcome": {
+        "status": "updated"
+      },
+      "snapshot_id": 4,
+      "document_revision": 1,
+      "scene_id": 1,
+      "body_count": 0,
+      "total_volume_mm3": 0.0,
+      "applying": false,
+      "tool_kind": "supported",
+      "error": null
+    },
+    {
+      "seq": 5,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "ui_intent",
+        "intent": {
+          "node": "tool_panel/fields/height",
+          "instance": {
+            "module": "tool_panel",
+            "instance": 3
+          },
+          "act": {
+            "set": {
+              "expression": "20 +"
+            }
+          },
+          "phase": "commit"
+        }
+      },
+      "outcome": {
+        "status": "updated"
+      },
+      "snapshot_id": 5,
+      "document_revision": 1,
+      "scene_id": 1,
+      "body_count": 0,
+      "total_volume_mm3": 0.0,
+      "applying": false,
+      "tool_kind": "supported",
+      "error": null
+    },
+    {
+      "seq": 6,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "ui_intent",
+        "intent": {
+          "node": "tool_panel/actions/ok",
+          "instance": {
+            "module": "tool_panel",
+            "instance": 3
+          },
+          "act": "activate",
+          "phase": "commit"
+        }
+      },
+      "outcome": {
+        "status": "pending"
+      },
+      "snapshot_id": 6,
+      "document_revision": 1,
+      "scene_id": 1,
+      "body_count": 0,
+      "total_volume_mm3": 0.0,
+      "applying": true,
+      "tool_kind": "supported",
+      "error": null
+    },
+    {
+      "seq": 7,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "tick"
+      },
+      "outcome": {
+        "status": "refused",
+        "code": "apply_refused",
+        "message": "invalid parameters for `solid.box`: height: expression: unexpected end of expression"
+      },
+      "snapshot_id": 7,
+      "document_revision": 1,
+      "scene_id": 1,
+      "body_count": 0,
+      "total_volume_mm3": 0.0,
+      "applying": false,
+      "tool_kind": "supported",
+      "error": "invalid parameters for `solid.box`: height: expression: unexpected end of expression"
+    },
+    {
+      "seq": 8,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "ui_intent",
+        "intent": {
+          "node": "tool_panel/fields/height",
+          "instance": {
+            "module": "tool_panel",
+            "instance": 3
+          },
+          "act": {
+            "set": {
+              "expression": "5"
+            }
+          },
+          "phase": "commit"
+        }
+      },
+      "outcome": {
+        "status": "updated"
+      },
+      "snapshot_id": 8,
+      "document_revision": 1,
+      "scene_id": 1,
+      "body_count": 0,
+      "total_volume_mm3": 0.0,
+      "applying": false,
+      "tool_kind": "supported",
+      "error": null
+    },
+    {
+      "seq": 9,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "ui_intent",
+        "intent": {
+          "node": "tool_panel/actions/ok",
+          "instance": {
+            "module": "tool_panel",
+            "instance": 3
+          },
+          "act": "activate",
+          "phase": "commit"
+        }
+      },
+      "outcome": {
+        "status": "pending"
+      },
+      "snapshot_id": 9,
+      "document_revision": 1,
+      "scene_id": 1,
+      "body_count": 0,
+      "total_volume_mm3": 0.0,
+      "applying": true,
+      "tool_kind": "supported",
+      "error": null
+    },
+    {
+      "seq": 10,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "tick"
+      },
+      "outcome": {
+        "status": "applied"
+      },
+      "snapshot_id": 10,
+      "document_revision": 3,
+      "scene_id": 2,
+      "body_count": 1,
+      "total_volume_mm3": 1000.0,
+      "applying": false,
+      "tool_kind": "none",
+      "error": null
+    },
+    {
+      "seq": 11,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "edit_feature",
+        "feature_id": 1
+      },
+      "outcome": {
+        "status": "updated"
+      },
+      "snapshot_id": 11,
+      "document_revision": 3,
+      "scene_id": 3,
+      "body_count": 1,
+      "total_volume_mm3": 1000.0,
+      "applying": false,
+      "tool_kind": "supported",
+      "error": null
+    },
+    {
+      "seq": 12,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "ui_intent",
+        "intent": {
+          "node": "tool_panel/fields/height",
+          "instance": {
+            "module": "tool_panel",
+            "instance": 4
+          },
+          "act": {
+            "set": {
+              "expression": "10"
+            }
+          },
+          "phase": "commit"
+        }
+      },
+      "outcome": {
+        "status": "updated"
+      },
+      "snapshot_id": 12,
+      "document_revision": 3,
+      "scene_id": 3,
+      "body_count": 1,
+      "total_volume_mm3": 1000.0,
+      "applying": false,
+      "tool_kind": "supported",
+      "error": null
+    },
+    {
+      "seq": 13,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "ui_intent",
+        "intent": {
+          "node": "tool_panel/actions/ok",
+          "instance": {
+            "module": "tool_panel",
+            "instance": 4
+          },
+          "act": "activate",
+          "phase": "commit"
+        }
+      },
+      "outcome": {
+        "status": "pending"
+      },
+      "snapshot_id": 13,
+      "document_revision": 3,
+      "scene_id": 3,
+      "body_count": 1,
+      "total_volume_mm3": 1000.0,
+      "applying": true,
+      "tool_kind": "supported",
+      "error": null
+    },
+    {
+      "seq": 14,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "tick"
+      },
+      "outcome": {
+        "status": "applied"
+      },
+      "snapshot_id": 14,
+      "document_revision": 6,
+      "scene_id": 4,
+      "body_count": 1,
+      "total_volume_mm3": 2000.0,
+      "applying": false,
+      "tool_kind": "none",
+      "error": null
+    },
+    {
+      "seq": 15,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "edit_feature",
+        "feature_id": 1
+      },
+      "outcome": {
+        "status": "updated"
+      },
+      "snapshot_id": 15,
+      "document_revision": 6,
+      "scene_id": 5,
+      "body_count": 1,
+      "total_volume_mm3": 2000.0,
+      "applying": false,
+      "tool_kind": "supported",
+      "error": null
+    },
+    {
+      "seq": 16,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "ui_intent",
+        "intent": {
+          "node": "tool_panel/fields/height",
+          "instance": {
+            "module": "tool_panel",
+            "instance": 5
+          },
+          "act": {
+            "set": {
+              "expression": "50"
+            }
+          },
+          "phase": "commit"
+        }
+      },
+      "outcome": {
+        "status": "updated"
+      },
+      "snapshot_id": 16,
+      "document_revision": 6,
+      "scene_id": 5,
+      "body_count": 1,
+      "total_volume_mm3": 2000.0,
+      "applying": false,
+      "tool_kind": "supported",
+      "error": null
+    },
+    {
+      "seq": 17,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "ui_intent",
+        "intent": {
+          "node": "tool_panel/actions/cancel",
+          "instance": {
+            "module": "tool_panel",
+            "instance": 5
+          },
+          "act": "activate",
+          "phase": "commit"
+        }
+      },
+      "outcome": {
+        "status": "cancelled"
+      },
+      "snapshot_id": 17,
+      "document_revision": 8,
+      "scene_id": 6,
+      "body_count": 1,
+      "total_volume_mm3": 2000.0,
+      "applying": false,
+      "tool_kind": "none",
+      "error": null
+    },
+    {
+      "seq": 18,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "ui_intent",
+        "intent": {
+          "node": "tool_panel/actions/ok",
+          "instance": {
+            "module": "tool_panel",
+            "instance": 5
+          },
+          "act": "activate",
+          "phase": "commit"
+        }
+      },
+      "outcome": {
+        "status": "refused",
+        "code": "stale_tool_epoch",
+        "message": "no active tool for intent `tool_panel/actions/ok` (epoch 5)"
+      },
+      "snapshot_id": 18,
+      "document_revision": 8,
+      "scene_id": 6,
+      "body_count": 1,
+      "total_volume_mm3": 2000.0,
+      "applying": false,
+      "tool_kind": "none",
+      "error": null
+    },
+    {
+      "seq": 19,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "undo"
+      },
+      "outcome": {
+        "status": "applied"
+      },
+      "snapshot_id": 19,
+      "document_revision": 9,
+      "scene_id": 7,
+      "body_count": 1,
+      "total_volume_mm3": 1000.0,
+      "applying": false,
+      "tool_kind": "none",
+      "error": null
+    },
+    {
+      "seq": 20,
+      "endpoint": "POST /api/intent",
+      "action": {
+        "kind": "redo"
+      },
+      "outcome": {
+        "status": "applied"
+      },
+      "snapshot_id": 20,
+      "document_revision": 10,
+      "scene_id": 8,
+      "body_count": 1,
+      "total_volume_mm3": 2000.0,
+      "applying": false,
+      "tool_kind": "none",
+      "error": null
+    }
+  ]
+}

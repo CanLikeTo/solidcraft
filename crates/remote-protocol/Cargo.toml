@@ -1,0 +1,16 @@
+[package]
+name = "solidcraft-remote-protocol"
+description = "Toolkit-free owned envelopes shared by the hosted native controller and the thin remote browser host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cad-mesh = { workspace = true }
+cad-values = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+solidcraft-ui-intent = { workspace = true }
