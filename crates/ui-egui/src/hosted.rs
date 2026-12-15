@@ -29,6 +29,15 @@ pub const TOOL_PANEL_MODULE: &str = "tool_panel";
 const OK_NODE_PATH: &str = "tool_panel/actions/ok";
 const CANCEL_NODE_PATH: &str = "tool_panel/actions/cancel";
 const DEFAULT_BODY_COLOR: [u8; 3] = [174, 186, 202];
+const SUPPORTED_OPEN_COMMANDS: &[&str] = &["solid.box"];
+
+fn is_supported_open_command(command: &str) -> bool {
+    SUPPORTED_OPEN_COMMANDS.contains(&command)
+}
+
+fn is_supported_edit_feature_kind(kind: &solidcraft_engine::doc::FeatureKind) -> bool {
+    matches!(kind, solidcraft_engine::doc::FeatureKind::Box { .. })
+}
 
 /// Injective, deterministic encoder mapping any raw field identifier into a valid `ui-intent`
 /// [`NodeId`] path segment (`[a-z0-9_.:-]+`).
@@ -1045,6 +1054,15 @@ impl HostedController {
         if self.app.applying.is_some() {
             return IntentOutcome::Refused { code: RefusalCode::Busy, message: "an apply operation is in progress".into() };
         }
+        // Validate the G0 command allowlist before retiring any active epoch, disturbing any open
+        // draft, or invoking the native desktop command dispatcher (`SolveApp::start` falls
+        // through to immediate mutating commands such as `file.new` or `edit.undo`).
+        if !is_supported_open_command(command) {
+            return IntentOutcome::Refused {
+                code: RefusalCode::UnsupportedTool,
+                message: format!("command `{command}` is not supported in the G0 remote proof"),
+            };
+        }
         if let Some(prev) = self.app.dialog.as_ref().map(|d| d.opened) {
             self.retire_epoch(prev);
         }
@@ -1069,8 +1087,17 @@ impl HostedController {
         if self.app.applying.is_some() {
             return IntentOutcome::Refused { code: RefusalCode::Busy, message: "an apply operation is in progress".into() };
         }
-        if self.app.session.doc.feature(feature_id).is_none() {
+        // Validate existence and supported feature kind against the committed document before
+        // retiring any active epoch, disturbing any open draft, or calling `SolveApp::edit_feature`
+        // (which can enter sketch editing or other non-dialog modes immediately).
+        let Some(feature) = self.committed_session().doc.feature(feature_id) else {
             return IntentOutcome::Refused { code: RefusalCode::UnknownFeature, message: format!("no timeline feature with id {feature_id}") };
+        };
+        if !is_supported_edit_feature_kind(&feature.kind) {
+            return IntentOutcome::Refused {
+                code: RefusalCode::UnsupportedTool,
+                message: format!("editing feature {feature_id} (`{}`) is not supported in the G0 remote proof", feature.name),
+            };
         }
         if let Some(prev) = self.app.dialog.as_ref().map(|d| d.opened) {
             self.retire_epoch(prev);
@@ -1451,9 +1478,15 @@ mod tests {
         } else {
             panic!("expected Supported presentation");
         }
-        // Canonical Apply refuses without mutating committed document revision or bodies.
+        // Canonical Apply refuses without mutating committed document identity, history, revision, or bodies.
+        let doc_before_refusal = std::sync::Arc::clone(&controller.app().session.doc);
+        let undo_before_refusal = controller.app().session.undo.len();
+        let redo_before_refusal = controller.app().session.redo.len();
         let refused = activate(&mut controller, epoch1.clone(), OK_NODE_PATH);
         assert!(matches!(refused.outcome, IntentOutcome::Refused { code: RefusalCode::ApplyRefused, .. }), "{:?}", refused.outcome);
+        assert!(std::sync::Arc::ptr_eq(&doc_before_refusal, &controller.app().session.doc), "invalid Apply must not mutate Session::doc");
+        assert_eq!(controller.app().session.undo.len(), undo_before_refusal);
+        assert_eq!(controller.app().session.redo.len(), redo_before_refusal);
         assert_eq!(refused.snapshot.document_revision, rev_before);
         assert_eq!(refused.snapshot.body_count, 0);
         assert!(refused.snapshot.error.is_some());
@@ -1479,6 +1512,7 @@ mod tests {
         assert!(!applied.snapshot.scene.bodies[0].mesh.triangles.is_empty());
         assert_eq!(applied.snapshot.scene.bounds_min, Some([0.0, 0.0, 0.0]));
         assert_eq!(applied.snapshot.scene.bounds_max, Some([20.0, 10.0, 5.0]));
+        assert_mesh_extrema(&applied.snapshot.scene.bodies[0].mesh, [0.0, 0.0, 0.0], [20.0, 10.0, 5.0]);
         applied.snapshot.scene.validate().unwrap();
 
         // 4. Stale intent from the closed/completed Box epoch is rejected.
@@ -1505,6 +1539,7 @@ mod tests {
         assert_eq!(edited.outcome, IntentOutcome::Applied);
         assert!((edited.snapshot.total_volume_mm3 - 2000.0).abs() < 1e-3, "got {}", edited.snapshot.total_volume_mm3);
         assert_eq!(edited.snapshot.scene.bounds_max, Some([20.0, 10.0, 10.0]));
+        assert_mesh_extrema(&edited.snapshot.scene.bodies[0].mesh, [0.0, 0.0, 0.0], [20.0, 10.0, 10.0]);
 
         // 6. Reopen Box1 again, change height to "40", then Cancel -> stays 2,000 mm^3 and rejects cancelled epoch!
         let reopen2 = controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::EditFeature { feature_id } });
@@ -1735,20 +1770,33 @@ mod tests {
         assert!(find_node(&comp_desc.root, &field_node_id(&[], "component_name").unwrap().to_string()).is_some());
     }
 
+    fn assert_mesh_extrema(mesh: &solidcraft_engine::geom::Mesh, expected_min: [f64; 3], expected_max: [f64; 3]) {
+        assert!(!mesh.positions.is_empty(), "CPU mesh must contain vertex positions");
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        for p in &mesh.positions {
+            let coords = [p.x, p.y, p.z];
+            for axis in 0..3 {
+                min[axis] = min[axis].min(coords[axis]);
+                max[axis] = max[axis].max(coords[axis]);
+            }
+        }
+        for axis in 0..3 {
+            assert!((min[axis] - expected_min[axis]).abs() < 1e-6, "mesh min axis {axis}: got {}, expected {}", min[axis], expected_min[axis]);
+            assert!((max[axis] - expected_max[axis]).abs() < 1e-6, "mesh max axis {axis}: got {}, expected {}", max[axis], expected_max[axis]);
+        }
+    }
+
     #[test]
     fn real_dialog_with_unknown_control_variant_reports_unsupported_and_refuses_apply() {
         let mut controller = HostedController::new(Session::default(), HostedConfig::default());
-        let opened =
-            controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::OpenTool { command: "solid.hole".into() } });
+        // Seed the native Hole dialog directly without exposing arbitrary command dispatch through OpenTool.
+        controller.app_mut().start("solid.hole");
+        let snap = controller.snapshot();
         assert!(
-            matches!(opened.outcome, IntentOutcome::Refused { code: RefusalCode::UnsupportedTool, .. }),
-            "expected UnsupportedTool refusal for Hole dialog, got {:?}",
-            opened.outcome
-        );
-        assert!(
-            matches!(opened.snapshot.tool, ToolPresentation::Unsupported { ref command, .. } if command == "solid.hole"),
+            matches!(snap.tool, ToolPresentation::Unsupported { ref command, .. } if command == "solid.hole"),
             "expected ToolPresentation::Unsupported, got {:?}",
-            opened.snapshot.tool
+            snap.tool
         );
         let epoch = InstanceEpoch { module: TOOL_PANEL_MODULE.into(), instance: controller.app().dialog.as_ref().unwrap().opened };
         let apply = activate(&mut controller, epoch.clone(), OK_NODE_PATH);
@@ -1757,5 +1805,124 @@ mod tests {
         let cancelled = activate(&mut controller, epoch, CANCEL_NODE_PATH);
         assert_eq!(cancelled.outcome, IntentOutcome::Cancelled);
         assert!(matches!(cancelled.snapshot.tool, ToolPresentation::None));
+    }
+
+    #[test]
+    fn unsupported_open_tool_and_edit_feature_refuse_before_dispatch_preserving_state() {
+        let mut controller = HostedController::new(Session::default(), HostedConfig::default());
+
+        // 1. Seed a committed 20x10x5 Box, edit it to 20x10x10 (creating non-empty undo history),
+        //    and add a real Sketch feature natively so the document holds an unsupported feature kind.
+        let opened =
+            controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::OpenTool { command: "solid.box".into() } });
+        let ToolPresentation::Supported { described, .. } = opened.snapshot.tool else {
+            panic!("expected Supported Box");
+        };
+        let ep1 = described.instance;
+        assert_eq!(set_expr(&mut controller, ep1.clone(), "length", "20").outcome, IntentOutcome::Updated);
+        assert_eq!(set_expr(&mut controller, ep1.clone(), "width", "10").outcome, IntentOutcome::Updated);
+        assert_eq!(set_expr(&mut controller, ep1.clone(), "height", "5").outcome, IntentOutcome::Updated);
+        assert_eq!(activate(&mut controller, ep1, OK_NODE_PATH).outcome, IntentOutcome::Applied);
+
+        let box_fid = controller.app().session.doc.features[0].id;
+        let reopen = controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::EditFeature { feature_id: box_fid } });
+        let ToolPresentation::Supported { described: edit_desc, .. } = reopen.snapshot.tool else {
+            panic!("expected Supported Box edit");
+        };
+        let ep2 = edit_desc.instance;
+        assert_eq!(set_expr(&mut controller, ep2.clone(), "height", "10").outcome, IntentOutcome::Updated);
+        assert_eq!(activate(&mut controller, ep2, OK_NODE_PATH).outcome, IntentOutcome::Applied);
+
+        let sketch_fid = controller.app_mut().run("sketch.create", json!({ "plane": "XY" })).unwrap()["sketch"].as_u64().unwrap();
+        controller.app_mut().run("sketch.finish", json!({})).unwrap();
+        assert!(controller.app().session.active_sketch.is_none());
+
+        let baseline = controller.snapshot();
+        assert_eq!(baseline.body_count, 1);
+        assert!((baseline.total_volume_mm3 - 2000.0).abs() < 1e-3);
+        let doc_ptr = std::sync::Arc::clone(&controller.app().session.doc);
+        let rev = controller.app().session.revision;
+        let undo_len = controller.app().session.undo.len();
+        let redo_len = controller.app().session.redo.len();
+        let feature_count = controller.app().session.doc.features.len();
+        assert!(undo_len >= 2, "expected non-empty undo history");
+
+        // 2. Mutating non-dialog command (`file.new`), history alias (`edit.undo`), and unsupported
+        //    feature kind (`Sketch`) must all refuse BEFORE native dispatch while preserving doc/history.
+        for (label, action) in [
+            ("file.new", ProofAction::OpenTool { command: "file.new".into() }),
+            ("edit.undo alias", ProofAction::OpenTool { command: "edit.undo".into() }),
+            ("solid.hole", ProofAction::OpenTool { command: "solid.hole".into() }),
+            ("sketch edit", ProofAction::EditFeature { feature_id: sketch_fid }),
+        ] {
+            let reply = controller.handle_request(ProofIntentRequest { snapshot_id: None, action });
+            assert!(
+                matches!(reply.outcome, IntentOutcome::Refused { code: RefusalCode::UnsupportedTool, .. }),
+                "{label}: expected UnsupportedTool, got {:?}",
+                reply.outcome
+            );
+            assert!(std::sync::Arc::ptr_eq(&doc_ptr, &controller.app().session.doc), "{label}: mutated Session::doc");
+            assert_eq!(controller.app().session.revision, rev, "{label}: changed revision");
+            assert_eq!(controller.app().session.undo.len(), undo_len, "{label}: mutated undo history");
+            assert_eq!(controller.app().session.redo.len(), redo_len, "{label}: mutated redo history");
+            assert_eq!(controller.app().session.doc.features.len(), feature_count, "{label}: changed features");
+            assert!(controller.app().session.active_sketch.is_none(), "{label}: entered sketch mode");
+            assert!(controller.app().dialog.is_none(), "{label}: opened a dialog");
+            assert!((reply.snapshot.total_volume_mm3 - 2000.0).abs() < 1e-3, "{label}: changed volume");
+        }
+
+        // 3. While an active Box draft is open, unsupported OpenTool and EditFeature requests must
+        //    refuse without replacing the draft, retiring its epoch, or mutating committed state.
+        let draft_open =
+            controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::OpenTool { command: "solid.box".into() } });
+        let ToolPresentation::Supported { described: draft_desc, .. } = draft_open.snapshot.tool else {
+            panic!("expected Supported Box draft");
+        };
+        let draft_epoch = draft_desc.instance;
+        assert_eq!(set_expr(&mut controller, draft_epoch.clone(), "height", "42").outcome, IntentOutcome::Updated);
+
+        let doc_during_draft = std::sync::Arc::clone(&controller.app().session.doc);
+        let rev_during_draft = controller.app().session.revision;
+        let undo_during_draft = controller.app().session.undo.len();
+        let redo_during_draft = controller.app().session.redo.len();
+
+        for (label, action) in [
+            ("file.new during draft", ProofAction::OpenTool { command: "file.new".into() }),
+            ("edit.undo during draft", ProofAction::OpenTool { command: "edit.undo".into() }),
+            ("solid.hole during draft", ProofAction::OpenTool { command: "solid.hole".into() }),
+            ("sketch edit during draft", ProofAction::EditFeature { feature_id: sketch_fid }),
+        ] {
+            let reply = controller.handle_request(ProofIntentRequest { snapshot_id: None, action });
+            assert!(
+                matches!(reply.outcome, IntentOutcome::Refused { code: RefusalCode::UnsupportedTool, .. }),
+                "{label}: expected UnsupportedTool, got {:?}",
+                reply.outcome
+            );
+            assert!(std::sync::Arc::ptr_eq(&doc_during_draft, &controller.app().session.doc), "{label}: mutated Session::doc");
+            assert_eq!(controller.app().session.revision, rev_during_draft, "{label}: changed revision");
+            assert_eq!(controller.app().session.undo.len(), undo_during_draft, "{label}: mutated undo history");
+            assert_eq!(controller.app().session.redo.len(), redo_during_draft, "{label}: mutated redo history");
+            assert!(controller.app().session.active_sketch.is_none(), "{label}: entered sketch mode");
+            let ToolPresentation::Supported { described: still_open, .. } = &reply.snapshot.tool else {
+                panic!("{label}: active Box draft was lost");
+            };
+            assert_eq!(still_open.instance, draft_epoch, "{label}: active epoch was retired or replaced");
+            let Some(Node { kind: NodeKind::Value(h), .. }) = find_node(&still_open.root, "tool_panel/fields/height") else {
+                panic!("{label}: missing height field in preserved draft");
+            };
+            assert_eq!(h.value, ValueData::Expression("42".into()), "{label}: active draft value changed");
+        }
+
+        // Confirm the preserved epoch is still live and accepts subsequent edits.
+        let follow_up = set_expr(&mut controller, draft_epoch.clone(), "height", "7");
+        assert_eq!(follow_up.outcome, IntentOutcome::Updated);
+        let ToolPresentation::Supported { described: updated_draft, .. } = &follow_up.snapshot.tool else {
+            panic!("expected Supported draft after follow-up edit");
+        };
+        assert_eq!(updated_draft.instance, draft_epoch);
+        let Some(Node { kind: NodeKind::Value(h), .. }) = find_node(&updated_draft.root, "tool_panel/fields/height") else {
+            panic!("missing height field");
+        };
+        assert_eq!(h.value, ValueData::Expression("7".into()));
     }
 }

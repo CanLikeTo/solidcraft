@@ -78,7 +78,9 @@ docker run --rm --shm-size=1g \
   cargo run --profile ci -p solidcraft-ui-egui --example remote_box_proof -- \
     --site dist/remote-web --out-dir docs/remote-server/evidence/t02
 
-# Cross-compile x86_64 test binaries on ARM64 and execute them in linux/amd64
+# Cross-compile x86_64 test binaries on ARM64 and record exact executable paths
+# from Cargo's JSON build messages (never glob `deps/solidcraft_ui_egui-*`, which
+# also matches `.d` files and stale cached artefacts).
 docker run --rm \
   -v "$PWD:/workspace" \
   -v /home/rael/solidcraft/.git:/home/rael/solidcraft/.git:ro \
@@ -87,13 +89,61 @@ docker run --rm \
   -v solidcraft-target-amd64:/workspace/target \
   -w /workspace \
   solidcraft-remote-cross:arm64 \
-  cargo test --no-run --profile ci --target x86_64-unknown-linux-gnu \
-    -p solidcraft-ui-egui --lib --test scenarios
+  bash -c '
+    set -euo pipefail
+    cargo test --no-run --message-format=json --profile ci --target x86_64-unknown-linux-gnu \
+      -p solidcraft-remote-protocol -p solidcraft-remote-web \
+      -p solidcraft-ui-egui --lib --test scenarios \
+    | python3 -c "
+import json, shlex, sys
+mapping = {
+    (\"solidcraft_remote_protocol\", \"lib\"): \"PROTO_BIN\",
+    (\"solidcraft_remote_web\", \"lib\"): \"WEB_BIN\",
+    (\"solidcraft_ui_egui\", \"lib\"): \"UI_BIN\",
+    (\"scenarios\", \"test\"): \"SCEN_BIN\",
+}
+found = {}
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get(\"reason\") == \"compiler-artifact\" and msg.get(\"executable\"):
+        t = msg[\"target\"]
+        for kind in t[\"kind\"]:
+            var = mapping.get((t[\"name\"], kind))
+            if var:
+                found[var] = msg[\"executable\"]
+missing = [v for v in mapping.values() if v not in found]
+if missing:
+    raise SystemExit(f\"missing expected test executables: {missing}\")
+with open(\"/workspace/target/x86_64-test-bins.env\", \"w\") as f:
+    for var in [\"PROTO_BIN\", \"WEB_BIN\", \"UI_BIN\", \"SCEN_BIN\"]:
+        line = f\"{var}={shlex.quote(found[var])}\"
+        f.write(line + \"\n\")
+        print(line)
+"
+  '
 
+# Execute the exact x86_64 ELF test binaries inside the linux/amd64 runtime container
 docker run --rm --platform linux/amd64 \
   -v "$PWD:/workspace" \
   -v solidcraft-target-amd64:/workspace/target:ro \
   -w /workspace \
   solidcraft-remote-runtime:amd64 \
-  bash -c 'uname -m && target/x86_64-unknown-linux-gnu/ci/deps/solidcraft_ui_egui-* hosted::tests'
+  bash -c '
+    set -euo pipefail
+    uname -m
+    source /workspace/target/x86_64-test-bins.env
+    file "$PROTO_BIN" "$WEB_BIN" "$UI_BIN" "$SCEN_BIN"
+    "$PROTO_BIN"
+    "$WEB_BIN"
+    "$UI_BIN" \
+      hosted::tests \
+      desktop_box_dialog_apply_edit_cancel_and_history_preserve_analytic_results \
+      apply_off_thread_tests::cancel_while_computing_applies_nothing \
+      apply_off_thread_tests::ok_computes_off_the_window_thread_saying_so_then_applies \
+      apply_off_thread_tests::ok_computing_off_the_window_thread_does_not_apply_in_the_frame_it_starts \
+      apply_off_thread_tests::changed_document_rejects_a_completed_result
+    SOLIDCRAFT_FORMS_PROTOTYPE=1 "$UI_BIN" \
+      hosted::tests::hosted_constructor_avoids_render_worker_and_ambient_forms_env
+    "$SCEN_BIN" s38_view_anim_no_jump s01_box_fillet_hole_shell
+  '
 ```

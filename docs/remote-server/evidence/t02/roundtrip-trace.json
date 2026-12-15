@@ -7,7 +7,7 @@
     "solidcraft-remote-web-dffb209722b655d5_bg.wasm": "sha256:8d9effd0633f0501094dfa7e08cffde4934d4945612d7ae868c50bc771ce8f82 (17147951 bytes)"
   },
   "chromium_version": "Chromium 156.0.8078.149 built on Debian GNU/Linux 12 (bookworm)",
-  "url": "http://127.0.0.1:38117/?webgl",
+  "url": "http://127.0.0.1:44809/?webgl",
   "gpu_adapter": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (LLVM 16.0.0) (0x0000C0DE)), SwiftShader driver)",
   "gpu_backend": "Gl",
   "gpu_device_type": "Cpu",
