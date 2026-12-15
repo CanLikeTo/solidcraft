@@ -777,6 +777,9 @@ fn a_drawn_point_click_while_ok_computes_changes_nothing() {
         cmds: Vec::new(),
         progress: Default::default(),
         quality: Default::default(),
+        #[cfg(not(target_arch = "wasm32"))]
+        worker: None,
+        cancel_on_drop: true,
     });
     h.step(&json!({"click":{"world":[10,5,20]}})).unwrap();
     assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty(), "the inputs hold");

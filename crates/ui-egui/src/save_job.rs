@@ -1346,6 +1346,9 @@ mod tests {
             cmds,
             progress: Default::default(),
             quality: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            worker: None,
+            cancel_on_drop: true,
         });
         finish.send(Ok(prepared)).ok().unwrap();
         // Run just the dialog, without the normal frame's save polling.

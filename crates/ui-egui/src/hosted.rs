@@ -14,9 +14,9 @@ use solidcraft_remote_protocol::{
 };
 use solidcraft_ui_intent::form::{Accessory, Element, Field, GeometryPick, PickOutcome, ResultSeverity};
 use solidcraft_ui_intent::{
-    Act, Action, ActionRef, ActionSetPurpose, Availability, Cardinality, ChoiceOption, CommitPolicy, Described, Emphasis, GroupPurpose, Hints,
-    InstanceEpoch, Intent, Lifetime, ModuleId, Node, NodeId, NodeKind, Phase, Role, Severity, Text, TextRole, UiAction, ValueData, ValueNode,
-    ValueType,
+    Act, ActKind, Action, ActionRef, ActionSetPurpose, Availability, Cardinality, ChoiceOption, CommitPolicy, Described, Dimensions, Effect,
+    Emphasis, Frame, GroupPurpose, Hints, Host, HostCaps, InputSource, InstanceEpoch, Intent, IntentSink, Lifetime, ModuleId, Node, NodeId, NodeKind,
+    Phase, PointerPrecision, Role, Screen, Severity, Text, TextEntry, TextRole, UiAction, ValueData, ValueNode, ValueType,
 };
 
 use crate::dialogs::tool_body::{Picks, ToolBody};
@@ -927,9 +927,74 @@ pub fn describe_fields_for_check<'a>(
     Ok((described, consumed))
 }
 
+/// Effect emitted by `solidcraft-ui-intent::Runtime` during headless hosted stepping, paired with
+/// its originating module and `InstanceEpoch` so timers/effects can be bound and retired cleanly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostedUiEffect {
+    pub module: ModuleId,
+    pub instance: InstanceEpoch,
+    pub effect: Effect,
+}
+
+/// Summary of one autonomous hosted background completion pass (`poll_background_work`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostedBackgroundStep {
+    pub settled_outcome: Option<IntentOutcome>,
+    pub state_changed: bool,
+    pub still_busy: bool,
+    pub needs_immediate_follow_up: bool,
+    pub reaped_workers: usize,
+    pub ui_effects: Vec<HostedUiEffect>,
+}
+
+struct HostedUiHost {
+    instances: BTreeMap<ModuleId, InstanceEpoch>,
+    effects: Vec<HostedUiEffect>,
+}
+
+impl HostedUiHost {
+    fn from_frame(frame: &Frame) -> Self {
+        let instances = frame.modules.iter().map(|m| (m.module.clone(), m.instance.clone())).collect();
+        Self { instances, effects: Vec::new() }
+    }
+
+    fn into_effects(self) -> Vec<HostedUiEffect> {
+        self.effects
+    }
+}
+
+impl Host for HostedUiHost {
+    fn caps(&self) -> HostCaps {
+        use ActKind::*;
+        HostCaps {
+            inputs: BTreeSet::from([InputSource::Mouse, InputSource::Keyboard]),
+            hover: true,
+            pointer_precision: PointerPrecision::Fine,
+            text_entry: TextEntry::Cheap,
+            producible: BTreeSet::from([Activate, Set, Select, Pick, Move, Drop, Rename, Expand, Focus, Hover, Dismiss, Gesture, Canvas]),
+            dimensions: Dimensions::Flat,
+            screen: Screen::Desktop,
+        }
+    }
+
+    fn present(&mut self, frame: &Frame, _sink: &IntentSink) {
+        for module in &frame.modules {
+            self.instances.insert(module.module.clone(), module.instance.clone());
+        }
+    }
+
+    fn apply_effects(&mut self, effects: &[(ModuleId, Effect)]) {
+        for (module, effect) in effects {
+            let instance = self.instances.get(module).cloned().unwrap_or_else(|| InstanceEpoch { module: module.as_str().to_owned(), instance: 0 });
+            self.effects.push(HostedUiEffect { module: module.clone(), instance, effect: effect.clone() });
+        }
+    }
+}
+
 /// Single-owner hosted controller wrapping [`SolveApp`] without window/GPU initialization.
 pub struct HostedController {
-    app: SolveApp,
+    app: Box<SolveApp>,
+    initial_revision: u64,
     snapshot_id: u64,
     scene_id: u64,
     cached_scene_key: Option<(u64, usize)>,
@@ -944,8 +1009,20 @@ pub struct HostedController {
 impl HostedController {
     /// Construct a hosted controller backed by [`SolveApp::new_hosted`].
     pub fn new(session: Session, config: HostedConfig) -> Self {
+        Self::from_app(SolveApp::new_hosted(session, config))
+    }
+
+    /// Construct a hosted controller backed by [`SolveApp::try_new_hosted`], rejecting an in-process
+    /// switch to a different import-cache root.
+    pub fn try_new(session: Session, config: HostedConfig) -> Result<Self, String> {
+        let app = SolveApp::try_new_hosted(session, config)?;
+        Ok(Self::from_app(app))
+    }
+
+    fn from_app(app: SolveApp) -> Self {
         let mut controller = Self {
-            app: SolveApp::new_hosted(session, config),
+            app: Box::new(app),
+            initial_revision: 0,
             snapshot_id: 0,
             scene_id: 0,
             cached_scene_key: None,
@@ -957,6 +1034,7 @@ impl HostedController {
             field_revisions: BTreeMap::new(),
         };
         let _ = controller.app.run("document.units", json!({ "units": "mm" }));
+        controller.initial_revision = controller.app.session.revision;
         controller
     }
 
@@ -969,6 +1047,192 @@ impl HostedController {
     /// pre-populating a selection or preselected `at` placement).
     pub fn app_mut(&mut self) -> &mut SolveApp {
         &mut self.app
+    }
+
+    /// Whether a supported background computation (`Applying` or `PendingFeatureEdit`) is in flight.
+    pub fn is_busy(&self) -> bool {
+        self.app.applying.is_some() || self.app.pending_feature_edit.is_some()
+    }
+
+    /// Whether the owner loop should schedule an immediate follow-up poll so a ready or unseen
+    /// `Applying` worker result cannot stall waiting for a future client request.
+    pub fn needs_immediate_poll(&self) -> bool {
+        self.app.applying.as_ref().is_some_and(dialogs::Applying::has_ready_or_unseen)
+    }
+
+    /// Active tool dialog epoch, if a tool dialog is currently open.
+    pub fn active_tool_epoch(&self) -> Option<u64> {
+        self.app.dialog.as_ref().map(|d| d.opened)
+    }
+
+    /// Whether a tool dialog is currently open.
+    pub fn has_open_tool(&self) -> bool {
+        self.app.dialog.is_some()
+    }
+
+    /// Authoritative committed session document identifier.
+    pub fn document_id(&self) -> &str {
+        &self.committed_session().document_id
+    }
+
+    /// Authoritative committed session numeric UID.
+    pub fn document_uid(&self) -> u64 {
+        self.committed_session().uid
+    }
+
+    /// Authoritative committed document revision.
+    pub fn document_revision(&self) -> u64 {
+        self.committed_session().revision
+    }
+
+    /// Whether the in-memory session has changes beyond its clean initial state.
+    pub fn has_unsaved_changes(&self) -> bool {
+        let session = self.committed_session();
+        session.revision != self.initial_revision || !session.doc.features.is_empty()
+    }
+
+    /// Advance the hosted monotonic clock (seconds) used by `SolveApp` / `ui_runtime` timers.
+    pub fn set_monotonic_now_secs(&mut self, secs: f64) {
+        if secs.is_finite() && secs >= 0.0 {
+            self.app.now = secs;
+        }
+    }
+
+    /// Reap any completed background worker thread handles owned by this controller.
+    pub fn reap_finished_workers(&mut self) -> usize {
+        self.app.reap_finished_workers()
+    }
+
+    /// Number of currently tracked live or un-reaped background worker threads.
+    pub fn active_worker_count(&self) -> usize {
+        self.app.tracked_worker_count()
+    }
+
+    /// Discard an idle, uncommitted tool draft during graceful shutdown through the shared Cancel
+    /// helper. Refuses to cancel when active background computation is in flight (`is_busy()`).
+    pub fn discard_idle_draft_for_shutdown(&mut self) -> bool {
+        if self.is_busy() {
+            return false;
+        }
+        let Some(epoch) = self.app.dialog.as_ref().map(|d| d.opened) else {
+            return false;
+        };
+        self.retire_epoch(epoch);
+        let _ = dialogs::step_open_dialog(&mut self.app, DialogStepInput { cancel: true, ..Default::default() });
+        self.sync_epoch_tracking();
+        self.reap_finished_workers();
+        true
+    }
+
+    /// Drain queued `ui-intent::Runtime` intents headlessly and return emitted effects paired with
+    /// their originating `(ModuleId, InstanceEpoch)`.
+    pub fn step_ui_runtime(&mut self) -> Vec<HostedUiEffect> {
+        let mut rt = std::mem::take(&mut self.app.ui_runtime);
+        let frame = rt.describe_all(&self.app);
+        let mut host = HostedUiHost::from_frame(&frame);
+        let _ = rt.dispatch_presented(&mut self.app, &frame, &mut host);
+        self.app.ui_runtime = rt;
+        host.into_effects()
+    }
+
+    /// Inspect the current `InstanceEpoch` of a registered `ui-intent` module, if present.
+    pub fn module_instance(&self, module: &ModuleId) -> Option<InstanceEpoch> {
+        let frame = self.app.ui_runtime.describe_matching(&self.app, |id| id == module);
+        frame.modules.into_iter().next().map(|m| m.instance)
+    }
+
+    /// Refresh a registered `ui-intent` module when its scheduled `Effect::WakeAfter` timer fires,
+    /// returning `None` if the module is missing or its `InstanceEpoch` has changed (stale timer).
+    pub fn refresh_ui_module_on_wakeup(&mut self, module: &ModuleId, expected: &InstanceEpoch) -> Option<Vec<HostedUiEffect>> {
+        let current = self.module_instance(module)?;
+        if &current != expected {
+            return None;
+        }
+        // Re-describe the module against the updated monotonic clock and drain any queued intents.
+        let _ = self.app.ui_runtime.describe_matching(&self.app, |id| id == module);
+        Some(self.step_ui_runtime())
+    }
+
+    /// Process supported background worker completions (`PendingFeatureEdit` and off-thread
+    /// `Applying`) and reap finished worker handles without requiring HTTP polling or painted frames.
+    pub fn poll_background_work(&mut self) -> HostedBackgroundStep {
+        let mut step = HostedBackgroundStep::default();
+        let had_feature_edit = self.app.pending_feature_edit.is_some();
+        let (feature_edit_pending, feature_edit_changed) = self.app.step_pending_feature_edit(false);
+        if feature_edit_changed {
+            step.state_changed = true;
+            if had_feature_edit && !feature_edit_pending {
+                self.sync_epoch_tracking();
+                step.settled_outcome = Some(match self.describe_open_tool() {
+                    ToolPresentation::Supported { .. } => IntentOutcome::Updated,
+                    ToolPresentation::Unsupported { reason, .. } => IntentOutcome::Refused { code: RefusalCode::UnsupportedTool, message: reason },
+                    ToolPresentation::None => IntentOutcome::Refused {
+                        code: RefusalCode::NoActiveTool,
+                        message: self
+                            .app
+                            .status
+                            .as_ref()
+                            .map(|(msg, _, _)| msg.clone())
+                            .unwrap_or_else(|| "feature edit preparation did not open a dialog".into()),
+                    },
+                });
+            }
+        }
+
+        if self.app.applying.is_some() {
+            let prev_epoch = self.app.dialog.as_ref().map(|d| d.opened);
+            if let Some(outcome) = dialogs::step_open_dialog(&mut self.app, DialogStepInput::default()) {
+                if self.app.dialog.is_none()
+                    && let Some(epoch) = prev_epoch
+                {
+                    self.retire_epoch(epoch);
+                }
+                self.sync_epoch_tracking();
+                if outcome.applied {
+                    step.state_changed = true;
+                    step.settled_outcome = Some(IntentOutcome::Applied);
+                } else if let Some(message) = outcome.refused_error {
+                    step.state_changed = true;
+                    step.settled_outcome = Some(IntentOutcome::Refused { code: RefusalCode::ApplyRefused, message });
+                } else if outcome.cancelled {
+                    step.state_changed = true;
+                    step.settled_outcome = Some(IntentOutcome::Cancelled);
+                } else if !outcome.applying {
+                    step.state_changed = true;
+                    step.settled_outcome = Some(IntentOutcome::Updated);
+                }
+            }
+        }
+
+        step.ui_effects = self.step_ui_runtime();
+        step.reaped_workers = self.reap_finished_workers();
+        step.still_busy = self.is_busy();
+        step.needs_immediate_follow_up = self.needs_immediate_poll();
+        step
+    }
+
+    /// Post a `ui-intent` into `ui_runtime` and return the resulting headless effects.
+    pub fn post_ui_runtime_intent(&mut self, intent: Intent) -> Result<Vec<HostedUiEffect>, String> {
+        self.app.ui_runtime.post().post(intent).map_err(|e| format!("{e:?}"))?;
+        Ok(self.step_ui_runtime())
+    }
+
+    /// Tests: attach a deterministic hook executed inside the off-thread `Applying` worker.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_apply_hook(&mut self, hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+        self.app.hosted_apply_hook = hook;
+    }
+
+    /// Tests: inspect the active off-thread `Applying` progress handle to assert non-cancellation.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn applying_progress(&self) -> Option<std::sync::Arc<solidcraft_engine::doc::progress::Progress>> {
+        self.app.applying.as_ref().map(|job| std::sync::Arc::clone(&job.progress))
+    }
+
+    /// Tests: register a `ui-intent::Module<SolveApp>` on the hosted controller's `ui_runtime`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn register_ui_module(&mut self, module: Box<dyn solidcraft_ui_intent::Module<SolveApp>>) {
+        self.app.ui_runtime.register(module);
     }
 
     /// Capture the current authoritative [`ProofSnapshot`] without mutating committed model state.
@@ -997,7 +1261,7 @@ impl HostedController {
             feature_count: self.cached_feature_count,
             body_count,
             total_volume_mm3: self.cached_total_volume_mm3,
-            applying: self.app.applying.is_some(),
+            applying: self.is_busy(),
             status,
             error: dialog_error.or(error),
         }
@@ -1051,7 +1315,7 @@ impl HostedController {
     }
 
     fn handle_open_tool(&mut self, command: &str) -> IntentOutcome {
-        if self.app.applying.is_some() {
+        if self.is_busy() {
             return IntentOutcome::Refused { code: RefusalCode::Busy, message: "an apply operation is in progress".into() };
         }
         // Validate the G0 command allowlist before retiring any active epoch, disturbing any open
@@ -1084,7 +1348,7 @@ impl HostedController {
     }
 
     fn handle_edit_feature(&mut self, feature_id: u64) -> IntentOutcome {
-        if self.app.applying.is_some() {
+        if self.is_busy() {
             return IntentOutcome::Refused { code: RefusalCode::Busy, message: "an apply operation is in progress".into() };
         }
         // Validate existence and supported feature kind against the committed document before
@@ -1104,6 +1368,9 @@ impl HostedController {
         }
         self.app.edit_feature(feature_id);
         self.sync_epoch_tracking();
+        if self.app.pending_feature_edit.is_some() {
+            return IntentOutcome::Pending;
+        }
         if self.app.dialog.is_none() {
             return IntentOutcome::Refused {
                 code: RefusalCode::UnsupportedTool,
@@ -1120,7 +1387,7 @@ impl HostedController {
     }
 
     fn handle_history(&mut self, command: &str, empty_code: RefusalCode) -> IntentOutcome {
-        if self.app.dialog.is_some() || self.app.applying.is_some() {
+        if self.app.dialog.is_some() || self.is_busy() {
             return IntentOutcome::Refused {
                 code: RefusalCode::Busy,
                 message: "finish_or_cancel_tool: apply or cancel the active tool before undo/redo".into(),
@@ -1133,28 +1400,11 @@ impl HostedController {
     }
 
     fn handle_tick(&mut self) -> IntentOutcome {
-        let prev_epoch = self.app.dialog.as_ref().map(|d| d.opened);
-        let Some(outcome) = dialogs::step_open_dialog(&mut self.app, DialogStepInput::default()) else {
-            self.sync_epoch_tracking();
-            return IntentOutcome::Updated;
-        };
-        if self.app.dialog.is_none()
-            && let Some(epoch) = prev_epoch
-        {
-            self.retire_epoch(epoch);
+        let step = self.poll_background_work();
+        if let Some(outcome) = step.settled_outcome {
+            return outcome;
         }
-        self.sync_epoch_tracking();
-        if outcome.applied {
-            IntentOutcome::Applied
-        } else if outcome.applying {
-            IntentOutcome::Pending
-        } else if let Some(message) = outcome.refused_error {
-            IntentOutcome::Refused { code: RefusalCode::ApplyRefused, message }
-        } else if outcome.cancelled {
-            IntentOutcome::Cancelled
-        } else {
-            IntentOutcome::Updated
-        }
+        if step.still_busy { IntentOutcome::Pending } else { IntentOutcome::Updated }
     }
 
     fn handle_ui_intent(&mut self, intent: Intent) -> IntentOutcome {
@@ -1184,6 +1434,12 @@ impl HostedController {
             if !matches!(intent.act, Act::Activate) {
                 return IntentOutcome::Refused { code: RefusalCode::InvalidValue, message: "Cancel action expects Activate".into() };
             }
+            if self.is_busy() {
+                return IntentOutcome::Refused {
+                    code: RefusalCode::Busy,
+                    message: "cannot cancel while a running computation is in flight (cancel_running_operation is false)".into(),
+                };
+            }
             self.retire_epoch(current_epoch);
             let _ = dialogs::step_open_dialog(&mut self.app, DialogStepInput { cancel: true, ..Default::default() });
             self.sync_epoch_tracking();
@@ -1194,7 +1450,7 @@ impl HostedController {
             if !matches!(intent.act, Act::Activate) {
                 return IntentOutcome::Refused { code: RefusalCode::InvalidValue, message: "OK action expects Activate".into() };
             }
-            if self.app.applying.is_some() {
+            if self.is_busy() {
                 return IntentOutcome::Refused { code: RefusalCode::Busy, message: "apply is already in progress".into() };
             }
             if let ToolPresentation::Unsupported { reason, .. } = self.describe_open_tool() {
@@ -1207,6 +1463,7 @@ impl HostedController {
                 self.retire_epoch(current_epoch);
             }
             self.sync_epoch_tracking();
+            self.reap_finished_workers();
             return if outcome.applied {
                 IntentOutcome::Applied
             } else if outcome.applying {
@@ -1218,7 +1475,7 @@ impl HostedController {
             };
         }
 
-        if self.app.applying.is_some() {
+        if self.is_busy() {
             return IntentOutcome::Refused { code: RefusalCode::Busy, message: "cannot edit fields while apply is computing".into() };
         }
 
@@ -1575,7 +1832,7 @@ mod tests {
     #[test]
     fn off_thread_apply_settles_through_hosted_tick_without_painted_frames() {
         let mut controller =
-            HostedController::new(Session::default(), HostedConfig { apply_off_thread: Some(Duration::ZERO), import_cache_dir: None });
+            HostedController::new(Session::default(), HostedConfig { apply_off_thread: Some(Duration::ZERO), import_cache_dir: None, wake: None });
         let opened =
             controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::OpenTool { command: "solid.box".into() } });
         let ToolPresentation::Supported { described, .. } = opened.snapshot.tool else {
@@ -1924,5 +2181,148 @@ mod tests {
             panic!("missing height field");
         };
         assert_eq!(h.value, ValueData::Expression("7".into()));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hosted_apply_worker_propagates_vfs_scope_wakes_and_does_not_cancel_on_hosted_cancel() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+
+        let root = std::env::temp_dir().join(format!("solidcraft-hosted-vfs-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("solidcraft-hosted-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
+        let outside_probe = outside.join("escape.sc");
+
+        let (scope, rejected) = solidcraft_engine::io::vfs::PathScope::new_strict([canonical_root.clone()]).unwrap();
+        assert!(rejected.is_empty());
+        let scope = scope.with_follow_open_design(false);
+
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_flag = Arc::clone(&woke);
+        let (entered_tx, entered_rx) = mpsc::channel::<(bool, bool)>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let entered_tx = Arc::new(Mutex::new(entered_tx));
+
+        solidcraft_engine::io::vfs::scoped(Some(scope), || {
+            let mut controller = HostedController::new(
+                Session::default(),
+                HostedConfig {
+                    apply_off_thread: Some(Duration::ZERO),
+                    import_cache_dir: None,
+                    wake: Some(Arc::new(move || {
+                        woke_flag.store(true, Ordering::SeqCst);
+                    })),
+                },
+            );
+            let inside_probe = canonical_root.join("allowed.sc");
+            controller.set_apply_hook(Some(Arc::new(move || {
+                let inside_ok = solidcraft_engine::io::vfs::check(&inside_probe.to_string_lossy()).is_ok();
+                let outside_refused = solidcraft_engine::io::vfs::check(&outside_probe.to_string_lossy()).is_err();
+                if let Ok(tx) = entered_tx.lock() {
+                    let _ = tx.send((inside_ok, outside_refused));
+                }
+                if let Ok(rx) = release_rx.lock() {
+                    let _ = rx.recv();
+                }
+            })));
+
+            let opened =
+                controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::OpenTool { command: "solid.box".into() } });
+            let ToolPresentation::Supported { described, .. } = opened.snapshot.tool else {
+                panic!("expected Supported Box");
+            };
+            let epoch = described.instance;
+            assert_eq!(set_expr(&mut controller, epoch.clone(), "length", "20").outcome, IntentOutcome::Updated);
+            assert_eq!(set_expr(&mut controller, epoch.clone(), "width", "10").outcome, IntentOutcome::Updated);
+            assert_eq!(set_expr(&mut controller, epoch.clone(), "height", "5").outcome, IntentOutcome::Updated);
+
+            let submitted = activate(&mut controller, epoch.clone(), OK_NODE_PATH);
+            assert_eq!(submitted.outcome, IntentOutcome::Pending);
+            assert!(controller.is_busy());
+            assert_eq!(controller.active_worker_count(), 1);
+
+            let (inside_ok, outside_refused) = entered_rx.recv_timeout(Duration::from_secs(5)).expect("apply worker entered hook");
+            assert!(inside_ok, "apply worker must allow paths inside hosted PathScope");
+            assert!(outside_refused, "apply worker must inherit PathScope and refuse paths outside workspace");
+
+            let progress = controller.applying_progress().expect("active applying progress");
+            assert!(!progress.is_cancelled());
+
+            // Cancel while computing is refused in hosted mode (`cancel_running_operation: false`).
+            let cancel_busy = activate(&mut controller, epoch, CANCEL_NODE_PATH);
+            assert!(matches!(cancel_busy.outcome, IntentOutcome::Refused { code: RefusalCode::Busy, .. }));
+            assert!(!progress.is_cancelled(), "refused cancel must not cancel progress");
+            assert!(!controller.discard_idle_draft_for_shutdown(), "shutdown draft discard must not run while busy");
+
+            release_tx.send(()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !woke.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(woke.load(Ordering::SeqCst), "apply worker completion must invoke hosted wake callback");
+
+            let step = controller.poll_background_work();
+            assert_eq!(step.settled_outcome, Some(IntentOutcome::Applied));
+            assert!(!step.still_busy);
+            assert_eq!(step.reaped_workers, 1);
+            assert_eq!(controller.active_worker_count(), 0);
+            assert!(!progress.is_cancelled(), "hosted completion must not call progress.cancel() on drop");
+            let snap = controller.snapshot();
+            assert_eq!(snap.body_count, 1);
+            assert!((snap.total_volume_mm3 - 1000.0).abs() < 1e-3);
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hosted_pending_feature_edit_settles_headlessly_and_reaps_worker() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_flag = Arc::clone(&woke);
+        let mut controller = HostedController::new(
+            Session::default(),
+            HostedConfig {
+                apply_off_thread: None,
+                import_cache_dir: None,
+                wake: Some(Arc::new(move || {
+                    woke_flag.store(true, Ordering::SeqCst);
+                })),
+            },
+        );
+        // Create a Box and then start an active sketch so `edit_feature` enters the asynchronous
+        // `prepare_feature_edit` worker path (`session.needs_sketch_finish_evaluation()`).
+        let box_id = controller.app_mut().run("solid.box", json!({ "length": "20 mm", "width": "10 mm", "height": "5 mm" })).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        controller.app_mut().run("sketch.create", json!({ "plane": "XY" })).unwrap();
+        controller.app_mut().run("sketch.rectangle.two_point", json!({ "p0": [0, 0], "p1": [5, 5] })).unwrap();
+
+        let reply = controller.handle_request(ProofIntentRequest { snapshot_id: None, action: ProofAction::EditFeature { feature_id: box_id } });
+        if reply.outcome == IntentOutcome::Pending {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !woke.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(woke.load(Ordering::SeqCst), "feature_edit worker must invoke hosted wake callback");
+            let step = controller.poll_background_work();
+            assert!(!step.still_busy);
+            assert_eq!(step.reaped_workers, 1);
+            assert_eq!(controller.active_worker_count(), 0);
+        }
+        let snap = controller.snapshot();
+        assert!(matches!(snap.tool, ToolPresentation::Supported { ref command, .. } if command == "solid.box"));
+        assert!(controller.discard_idle_draft_for_shutdown(), "idle draft discards cleanly on shutdown");
+        assert!(!controller.has_open_tool());
     }
 }

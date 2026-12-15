@@ -1743,6 +1743,9 @@ fn the_path_holds_while_ok_computes() {
         cmds: Vec::new(),
         progress: Default::default(),
         quality: Default::default(),
+        #[cfg(not(target_arch = "wasm32"))]
+        worker: None,
+        cancel_on_drop: true,
     });
     assert!(!super::take_out(&mut app, &picks[1]));
     super::remove_tubes(&mut app, &["pair1".to_string()]);

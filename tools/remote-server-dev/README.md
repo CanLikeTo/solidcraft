@@ -146,4 +146,76 @@ docker run --rm --platform linux/amd64 \
       hosted::tests::hosted_constructor_avoids_render_worker_and_ambient_forms_env
     "$SCEN_BIN" s38_view_anim_no_jump s01_box_fillet_hole_shell
   '
+
+# M1/T03: Cross-compile the x86_64 `solidcraft` binary + serve/lifecycle/scenario
+# test binaries and execute them inside `solidcraft-remote-runtime:amd64`.
+docker run --rm \
+  -v "$PWD:/workspace" \
+  -v /home/rael/solidcraft/.git:/home/rael/solidcraft/.git:ro \
+  -v solidcraft-cargo-registry:/usr/local/cargo/registry \
+  -v solidcraft-cargo-git:/usr/local/cargo/git \
+  -v solidcraft-target-amd64:/workspace/target \
+  -w /workspace \
+  solidcraft-remote-cross:arm64 \
+  bash -c '
+    set -euo pipefail
+    {
+      cargo build --message-format=json --profile ci --target x86_64-unknown-linux-gnu -p solidcraft
+      cargo test --no-run --message-format=json --profile ci --target x86_64-unknown-linux-gnu \
+        -p solidcraft -p solidcraft-ui-egui --lib --test scenarios
+    } | python3 -c "
+import json, shlex, sys
+mapping = {
+    (\"solidcraft\", \"bin\", False): \"SOLIDCRAFT_BIN\",
+    (\"solidcraft\", \"lib\", True): \"APP_TEST_BIN\",
+    (\"solidcraft_ui_egui\", \"lib\", True): \"UI_TEST_BIN\",
+    (\"scenarios\", \"test\", True): \"SCEN_TEST_BIN\",
+}
+found = {}
+for line in sys.stdin:
+    line = line.strip()
+    if not line.startswith(\"{\"):
+        continue
+    msg = json.loads(line)
+    if msg.get(\"reason\") == \"compiler-artifact\" and msg.get(\"executable\"):
+        t = msg[\"target\"]
+        is_test = bool(msg.get(\"profile\", {}).get(\"test\", False))
+        for kind in t[\"kind\"]:
+            var = mapping.get((t[\"name\"], kind, is_test))
+            if var:
+                found[var] = msg[\"executable\"]
+missing = [v for v in mapping.values() if v not in found]
+if missing:
+    raise SystemExit(f\"missing expected executables: {missing}\")
+with open(\"/workspace/target/x86_64-t03-bins.env\", \"w\") as f:
+    for var in [\"SOLIDCRAFT_BIN\", \"APP_TEST_BIN\", \"UI_TEST_BIN\", \"SCEN_TEST_BIN\"]:
+        out = f\"{var}={shlex.quote(found[var])}\"
+        f.write(out + \"\n\")
+        print(out)
+"
+  '
+
+docker run --rm --platform linux/amd64 \
+  -v "$PWD:/workspace:ro" \
+  -v solidcraft-target-amd64:/workspace/target:ro \
+  -w /workspace \
+  solidcraft-remote-runtime:amd64 \
+  bash -c '
+    set -euo pipefail
+    uname -a
+    source /workspace/target/x86_64-t03-bins.env
+    file "$SOLIDCRAFT_BIN" "$APP_TEST_BIN" "$UI_TEST_BIN" "$SCEN_TEST_BIN"
+    SOLIDCRAFT_SERVE_SMOKE_BIN="$SOLIDCRAFT_BIN" "$APP_TEST_BIN" \
+      serve::tests startup::tests system_quit::tests single_instance::tests
+    "$UI_TEST_BIN" \
+      hosted::tests \
+      desktop_box_dialog_apply_edit_cancel_and_history_preserve_analytic_results \
+      apply_off_thread_tests::cancel_while_computing_applies_nothing \
+      apply_off_thread_tests::ok_computes_off_the_window_thread_saying_so_then_applies \
+      apply_off_thread_tests::ok_computing_off_the_window_thread_does_not_apply_in_the_frame_it_starts \
+      apply_off_thread_tests::changed_document_rejects_a_completed_result
+    SOLIDCRAFT_FORMS_PROTOTYPE=1 "$UI_TEST_BIN" \
+      hosted::tests::hosted_constructor_avoids_render_worker_and_ambient_forms_env
+    "$SCEN_TEST_BIN" s38_view_anim_no_jump s01_box_fillet_hole_shell
+  '
 ```

@@ -104,8 +104,10 @@ fn run() -> Result<(), String> {
     let owner_handle = std::thread::Builder::new()
         .name("hosted-controller-owner".into())
         .spawn(move || {
-            let mut controller =
-                HostedController::new(Session::default(), HostedConfig { apply_off_thread: Some(Duration::ZERO), import_cache_dir: None });
+            let mut controller = HostedController::new(
+                Session::default(),
+                HostedConfig { apply_off_thread: Some(Duration::ZERO), import_cache_dir: None, wake: None },
+            );
             let mut seq: u64 = 0;
             while let Ok(msg) = owner_rx.recv() {
                 match msg {

@@ -729,14 +729,30 @@ impl Default for UiState {
     }
 }
 
+/// Callback fired by hosted background workers when completion becomes ready so the owner event
+/// loop wakes without polling or painted frames.
+pub type HostedWakeFn = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// Explicit host configuration for running [`SolveApp`] without a desktop window, GPU device,
-/// or ambient desktop side effects (D02 / M0/T02).
-#[derive(Clone, Debug, Default)]
+/// or ambient desktop side effects (D02 / M0/T02 / M1/T03).
+#[derive(Clone, Default)]
 pub struct HostedConfig {
     /// Whether dialog apply runs on an off-thread worker (`Some(wait)`) or synchronously (`None`).
     pub apply_off_thread: Option<std::time::Duration>,
     /// Optional explicit import-cache directory; when `None`, no ambient temp directory is configured.
     pub import_cache_dir: Option<std::path::PathBuf>,
+    /// Optional wake callback fired when a hosted background worker completes.
+    pub wake: Option<HostedWakeFn>,
+}
+
+impl std::fmt::Debug for HostedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostedConfig")
+            .field("apply_off_thread", &self.apply_off_thread)
+            .field("import_cache_dir", &self.import_cache_dir)
+            .field("wake", &self.wake.as_ref().map(|_| "<HostedWakeFn>"))
+            .finish()
+    }
 }
 
 /// Host services injected by the app so this crate stays portable.
@@ -1183,6 +1199,16 @@ pub struct SolveApp {
     /// One bounded native render proof/retirement owner, independent of tab state.
     /// Boxed: about 60 KB, a quarter of the app, which tests keep on the stack several times over.
     pub(crate) render_preparation: Box<render_workspace::prepare::State>,
+    /// Whether this controller was constructed in hosted mode (`SolveApp::new_hosted` / `try_new_hosted`).
+    pub(crate) hosted_mode: bool,
+    /// Hosted background worker completion wake callback.
+    pub(crate) hosted_wake: Option<HostedWakeFn>,
+    /// Completed background worker threads awaiting deterministic join/reaping in hosted mode.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) finished_workers: Vec<std::thread::JoinHandle<()>>,
+    /// Tests: deterministic synchronization hook invoked inside the off-thread apply worker.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) hosted_apply_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// Tests: work started off the window thread (a feature's evaluation, a Properties
     /// measurement) waits for this before it reports done.
     #[cfg(test)]
@@ -1545,6 +1571,51 @@ impl SolveApp {
         Self::construct(session, Services::default(), Some(config))
     }
 
+    /// Fallible hosted constructor that enforces process-wide import-cache root immutability: if
+    /// `config.import_cache_dir` names a different directory than one already pinned in this
+    /// process, returns an error instead of silently reusing the earlier cache root.
+    pub fn try_new_hosted(session: Session, config: HostedConfig) -> Result<Self, String> {
+        if let Some(dir) = &config.import_cache_dir
+            && let Err(existing) = solidcraft_engine::try_use_import_cache_dir(dir.clone())
+        {
+            return Err(format!(
+                "import cache directory is already pinned to `{}`; cannot switch to `{}` in the same process",
+                existing.display(),
+                dir.display()
+            ));
+        }
+        Ok(Self::construct(session, Services::default(), Some(config)))
+    }
+
+    /// Reap any completed background worker thread handles tracked by this controller.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reap_finished_workers(&mut self) -> usize {
+        let mut reaped = 0usize;
+        for handle in self.finished_workers.drain(..) {
+            let _ = handle.join();
+            reaped = reaped.saturating_add(1);
+        }
+        reaped
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn reap_finished_workers(&mut self) -> usize {
+        0
+    }
+
+    /// Number of currently tracked live or un-reaped background worker threads owned by this app.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn tracked_worker_count(&self) -> usize {
+        let applying = usize::from(self.applying.as_ref().is_some_and(|job| job.worker.is_some()));
+        let feature_edit = usize::from(self.pending_feature_edit.as_ref().is_some_and(|pending| pending.has_worker()));
+        applying.saturating_add(feature_edit).saturating_add(self.finished_workers.len())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn tracked_worker_count(&self) -> usize {
+        0
+    }
+
     /// Whether a background render-image job host is attached to this controller.
     pub fn has_render_job_host(&self) -> bool {
         self.render_workspace.image_host.is_some()
@@ -1600,6 +1671,7 @@ impl SolveApp {
             solidcraft_engine::slicer_files::clean_old();
         }
         let apply_off_thread = hosted.as_ref().and_then(|c| c.apply_off_thread);
+        let hosted_wake = hosted.as_ref().and_then(|c| c.wake.clone());
         let tree = browser::TreeState::for_session(session.uid);
         let mut app = SolveApp {
             panel_runtime: None,
@@ -1718,6 +1790,12 @@ impl SolveApp {
             apply_off_thread,
             read_answers: None,
             render_preparation: Default::default(),
+            hosted_mode: is_hosted,
+            hosted_wake,
+            #[cfg(not(target_arch = "wasm32"))]
+            finished_workers: Vec::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            hosted_apply_hook: None,
             #[cfg(test)]
             apply_gate: None,
             last_command: None,

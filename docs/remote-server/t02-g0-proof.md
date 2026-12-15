@@ -3,8 +3,8 @@
 - **Ticket:** [CanLikeTo/solidcraft#3](https://github.com/CanLikeTo/solidcraft/issues/3) (`[M0/T02] Prove the existing Box tool across an owned-data boundary`)
 - **Canonical contract:** [CanLikeTo/solidcraft#1](https://github.com/CanLikeTo/solidcraft/issues/1) (Section 2, D02, D03, C05, C06, Gate G0)
 - **Base revision:** [`42036920a1e4d5c172af88c7cedfd6acb60f2268`](https://github.com/CanLikeTo/solidcraft/commit/42036920a1e4d5c172af88c7cedfd6acb60f2268) (`origin/t01-baseline-audit`, built on `origin/main` `860ba9eb006c48153305a80a8a9628790a81f41e`)
-- **Branch:** `t02-box-boundary` (commit SHA pinned in the [#3 handoff comment](https://github.com/CanLikeTo/solidcraft/issues/3))
-- **Gate G0 Status:** **Functional G0 verification complete; awaiting reviewer acceptance** — all `G0-01`..`G0-08` items verified with executed tests (including pre-dispatch G0 command/feature allowlist checks and regressions), verified WASM D02 closure, visually inspected live Chromium/CDP round-trip screenshots and trace, and executed Linux `x86_64` binaries under QEMU `linux/amd64` functional emulation (no performance claims drawn from emulated runs). Demonstrated Box support is marked **G0 prototype** only; broader R1 remains pending.
+- **Branch:** `t02-box-boundary` (accepted at commit [`d36a4694b02d26eef7ce01db5fb7ec0445601f0c`](https://github.com/CanLikeTo/solidcraft/commit/d36a4694b02d26eef7ce01db5fb7ec0445601f0c))
+- **Gate G0 Status:** **Accepted (historical M0/T02 Gate G0 record)** — Gate G0 was accepted in [#3 comment 7738130185](https://github.com/CanLikeTo/solidcraft/issues/3#issuecomment-7738130185) at [`d36a4694b02d26eef7ce01db5fb7ec0445601f0c`](https://github.com/CanLikeTo/solidcraft/commit/d36a4694b02d26eef7ce01db5fb7ec0445601f0c). The sections, commands, screenshots, and traces below are preserved intact as the historical T02 evidence and are not relabelled for later milestones; see [`t03-server-lifecycle.md`](./t03-server-lifecycle.md) for M1/T03 evidence. Demonstrated Box support remains marked **G0 prototype** until broader R1 tickets pass acceptance.
 
 ---
 

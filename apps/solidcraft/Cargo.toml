@@ -75,6 +75,8 @@ solidcraft-control = { workspace = true }
 # The D3D12 shader compiler the window starts with (#6756).
 solidcraft-gpu = { workspace = true }
 solidcraft-ui-egui = { workspace = true }
+solidcraft-ui-intent = { workspace = true }
+solidcraft-remote-protocol = { workspace = true }
 # SolidCraft's look (icons, glyphs, built-in themes), installed at startup.
 solidcraft-look = { workspace = true }
 solidcraft-ui-text = { workspace = true }
@@ -165,9 +167,13 @@ block2 = "0.6"
 libc = "0.2"
 
 [target.'cfg(unix)'.dependencies]
-# A shutdown's SIGTERM closes the app cleanly (src/system_quit.rs), through a safe API (no unsafe);
-# its signal-hook-registry is already in the tree.
+# A shutdown's SIGTERM closes the app cleanly (src/system_quit.rs, src/serve/signals.rs), through
+# a safe API (no unsafe); its signal-hook-registry is already in the tree.
 signal-hook = { version = "0.4.5", default-features = false, features = ["iterator"] }
+# Safe Unix process/fs queries: watchdog stop signals (src/watchdog.rs), workspace effective-UID
+# ownership checks and O_NOFOLLOW lock opens (src/serve/workspace.rs); already in the tree through
+# crates/io (MIT OR Apache-2.0).
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process"] }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["x11"] }
@@ -176,9 +182,6 @@ winit = { version = "0.30", default-features = false, features = ["x11"] }
 # already in the tree through eframe and winit).
 raw-window-handle = "0.6"
 x11rb = { version = "0.13", default-features = false }
-# The crash watchdog passes a stop signal on to the app it runs (src/watchdog.rs), through a safe
-# API (no unsafe); already in the tree through crates/io (MIT OR Apache-2.0).
-rustix = { version = "1", default-features = false, features = ["std", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The desktop's dark or light preference through the XDG Desktop Portal (src/desktop_theme.rs,
@@ -198,4 +201,5 @@ embed-resource = "3.0.11"
 solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 # Protocol-to-UI regression coverage belongs in the app, above both layer-five crates.
 solidcraft-mcp = { workspace = true }
+solidcraft-ui-egui = { workspace = true, features = ["test-support"] }
 solidcraft-ui-kit = { workspace = true, features = ["test-support"] }

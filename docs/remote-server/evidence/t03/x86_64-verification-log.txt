@@ -1,0 +1,132 @@
+# Executed x86-64 Verification Suites Log (M1/T03)
+# Container: solidcraft-remote-runtime:amd64 (--platform linux/amd64, QEMU user-mode emulation on ARM64 host)
+# Emulation disclosure: functional verification only; zero performance conclusions drawn from QEMU runs.
+
+=== runtime identity ===
+Linux 1c65b23e5b4f 7.3.0-7-1-ARCH #1 SMP PREEMPT_DYNAMIC Fri, 04 Dec 2026 10:02:13 +0000 x86_64 GNU/Linux
+4096
+/workspace/target/x86_64-unknown-linux-gnu/ci/solidcraft:                               ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=cf785565917a4d87c0f50c5a71f71f926c26485b, for GNU/Linux 3.2.0, with debug_info, not stripped
+/workspace/target/x86_64-unknown-linux-gnu/ci/deps/solidcraft-50956d1fefcf1ff4:         ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=5895c66d0a2f3f6e928eb183647586ca0b46ff1f, for GNU/Linux 3.2.0, with debug_info, not stripped
+/workspace/target/x86_64-unknown-linux-gnu/ci/deps/solidcraft_ui_egui-43de83d428464b1c: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=de1fa6951828a199edac1c69798b7f62931706b0, for GNU/Linux 3.2.0, with debug_info, not stripped
+/workspace/target/x86_64-unknown-linux-gnu/ci/deps/scenarios-d42e1d5329390c15:          ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=6986f4b37c2f28056534c1fab5e3256302c839ec, for GNU/Linux 3.2.0, with debug_info, not stripped
+4d8bd584ebe69c5345d1c524e76f6c2384e1e87d1a9a3a8d2bc25dafa01e4207  /workspace/target/x86_64-unknown-linux-gnu/ci/solidcraft
+a03bfb83821285594847879641899abfc68688179147b8b82db1199c577067d5  /workspace/target/x86_64-unknown-linux-gnu/ci/deps/solidcraft-50956d1fefcf1ff4
+a2acf0fe30a53dd6a4d8074d2702d768b61d18d946d604106598be2cb59a0061  /workspace/target/x86_64-unknown-linux-gnu/ci/deps/solidcraft_ui_egui-43de83d428464b1c
+5ab1474db0eec1cc58bf114f1bd002a9e655547c45be04cb91e1bd7b8d2b88ae  /workspace/target/x86_64-unknown-linux-gnu/ci/deps/scenarios-d42e1d5329390c15
+
+=== x86_64 solidcraft tests (parallel, with real x86_64 binary smoke) ===
+
+running 74 tests
+test serve::tests::cli_preserves_desktop_cli_mcp_gpu_probe_and_positional_dispatch ... ok
+test serve::tests::signal_child_helper ... ok
+test serve::tests::cli_parses_serve_defaults_loopback_and_help_version ... ok
+test serve::tests::cli_rejects_conflicts_stray_flags_non_loopback_and_hostnames ... ok
+test serve::tests::workspace_creates_privately_confines_scope_and_enforces_exclusive_lock ... ok
+test serve::tests::workspace_rejects_unprivate_dir_and_internal_symlinks_without_modifying_permissions ... ok
+test single_instance::tests::a_bare_launch_with_no_instance_starts_normally ... ok
+test single_instance::tests::a_launch_with_an_option_and_no_file_opens_its_own_window ... ok
+test single_instance::tests::a_bare_launch_raises_the_running_instance ... ok
+test single_instance::tests::a_raise_request_names_no_files ... ok
+test single_instance::tests::a_read_only_request_names_its_files_apart ... ok
+test single_instance::tests::a_plain_ok_to_a_read_only_request_starts_a_window_of_its_own ... ok
+test single_instance::tests::a_file_reaches_the_running_instance ... ok
+test single_instance::tests::a_read_only_file_reaches_the_running_instance_read_only ... ok
+test single_instance::tests::a_second_listener_does_not_take_the_channel ... ok
+test single_instance::tests::a_workshop_link_reaches_the_running_instance ... ok
+test single_instance::tests::an_instance_from_before_links_leaves_the_link_to_this_launch ... ok
+test single_instance::tests::held_files_keep_whether_they_open_read_only ... ok
+test single_instance::tests::held_links_wait_for_the_window ... ok
+test single_instance::tests::long_socket_paths_are_not_used ... ok
+test single_instance::tests::an_instance_from_before_the_option_opens_no_read_only_file ... ok
+test single_instance::tests::only_existing_absolute_files_pass ... ok
+test single_instance::tests::only_the_read_only_answer_takes_a_read_only_request ... ok
+test single_instance::tests::relative_paths_become_absolute ... ok
+test single_instance::tests::request_needs_the_token_and_text_files ... ok
+test single_instance::tests::nobody_listening_starts_normally ... ok
+test startup::tests::a_missing_named_adapter_falls_back_to_wgpus_pick ... ok
+test startup::tests::a_backend_attempt_is_never_returned_when_its_marker_cannot_be_saved ... ok
+test startup::tests::adapter_names_environment_override_and_missing_card_fallback ... ok
+test single_instance::tests::a_wrong_token_is_refused ... ok
+test startup::tests::an_opengl_adapter_picked_among_all_backends_gets_the_system_title_bar ... ok
+test startup::tests::an_open_url_launch_takes_the_link_and_nothing_else ... ok
+test startup::tests::automatic_adapter_leaves_selection_to_wgpu ... ok
+test startup::tests::automatic_is_d3d12_alone_on_windows_and_a_choice_or_the_software_renderer_names_the_rest ... ok
+test single_instance::tests::a_stopped_instance_takes_no_files ... ok
+test startup::tests::automatic_adapter_preserves_the_previous_request_configuration ... ok
+test startup::tests::closing_while_starting_is_not_a_failed_start_unless_the_app_closed_itself ... ok
+test startup::tests::file_urls_name_local_paths ... ok
+test startup::tests::backend_start_marks_the_attempt_before_selection_and_keeps_it_after_a_presented_frame ... ok
+test startup::tests::backend_start_rollback_and_confirmation_cannot_overwrite_a_newer_choice ... ok
+test startup::tests::graphics_restart_keeps_launch_options_and_uses_the_current_saved_tabs ... ok
+test startup::tests::graphics_restart_applies_saved_choices_and_reopens_saved_designs ... ok
+test startup::tests::isolated_settings_are_explicit_absolute_and_never_fall_back ... ok
+test startup::tests::graphics_restart_uses_an_appimage_only_from_its_own_existing_mount ... ok
+test startup::tests::launches_that_never_got_a_window_are_counted_until_one_does ... ok
+test startup::tests::interrupted_backend_start_restores_the_exact_previous_choice_once ... ok
+test startup::tests::malformed_backend_guards_use_the_previous_api_or_automatic_without_touching_other_settings ... ok
+test startup::tests::max_file_size_parses_sizes_and_refuses_bad_ones ... ok
+test startup::tests::only_opengl_on_windows_gets_the_system_title_bar ... ok
+test startup::tests::preference_keeps_a_named_card_even_when_surface_says_incompatible ... ok
+test startup::tests::safe_graphics_never_triggers_on_launches_that_come_up ... ok
+test startup::tests::safe_graphics_sticks_after_two_failures_until_full_graphics_is_asked_for ... ok
+test startup::tests::safe_graphics_triggers_after_a_failed_start_or_a_lost_device ... ok
+test startup::tests::safe_override_and_fallback_launches_leave_backend_attempts_untouched ... ok
+test startup::tests::safe_graphics_asked_for_applies_to_one_launch_and_the_record_survives_graphics_json ... ok
+test startup::tests::settings_that_do_not_read_are_moved_aside_and_good_ones_stay ... ok
+test startup::tests::a_settings_save_the_system_refuses_leaves_no_temporary_file ... ok
+test startup::tests::sticky_safe_graphics_from_another_build_or_driver_tries_the_hardware_adapter_again ... ok
+test startup::tests::switches_read_from_the_environment ... ok
+test startup::tests::the_fallback_note_stays_on_one_bounded_line ... ok
+test startup::tests::the_message_names_the_settings_folder_and_safe_mode ... ok
+test startup::tests::the_software_adapter_is_preferred_and_its_absence_is_an_error_not_a_panic ... ok
+test startup::tests::startup_graphics_api_is_authoritative_over_stale_ui_preferences ... ok
+test system_quit::tests::a_sigterm_closes_cleanly_and_the_next_start_reports_nothing ... ok
+test system_quit::tests::child ... ok
+test system_quit::tests::a_second_sigterm_stops_the_app_at_once_and_counts_as_unclean ... ok
+test startup::tests::settings_saved_at_once_from_two_windows_stay_whole ... ok
+test serve::tests::child_process_second_sigterm_forces_immediate_termination_and_releases_lock ... ok
+test serve::tests::child_process_shutdown_timeout_exits_nonzero_truthfully_and_releases_lock ... ok
+test serve::tests::child_process_repeated_startup_shutdown_keeps_threads_bounded ... ok
+test startup::tests::logic_only_ticks_and_extra_ui_passes_do_not_finish_startup ... ok
+test serve::tests::headless_solidcraft_binary_smoke_when_binary_provided ... ok
+test serve::tests::graceful_shutdown_settles_active_apply_and_timeout_preserves_lock_without_cancelling ... ok
+test serve::tests::hosted_runtime_end_to_end_lifecycle_status_workers_timers_shutdown_and_repeat ... ok
+
+test result: ok. 74 passed; 0 failed; 0 ignored; 0 measured; 210 filtered out; finished in 2.87s
+
+=== x86_64 solidcraft-ui-egui lib tests ===
+
+running 16 tests
+test hosted::tests::ancestry_disambiguates_same_local_field_ids_and_consumes_intent_once ... ok
+test hosted::tests::hosted_constructor_avoids_render_worker_and_ambient_forms_env ... ok
+test hosted::tests::dependent_fields_settle_on_placement_and_operation_changes ... ok
+test hosted::tests::point_clear_and_removable_position_preserve_distinct_native_semantics ... ok
+test hosted::tests::real_dialog_with_unknown_control_variant_reports_unsupported_and_refuses_apply ... ok
+test hosted::tests::unknown_control_variant_marks_tool_explicitly_unsupported ... ok
+test hosted::tests::off_thread_apply_settles_through_hosted_tick_without_painted_frames ... ok
+test hosted::tests::hosted_apply_worker_propagates_vfs_scope_wakes_and_does_not_cancel_on_hosted_cancel ... ok
+test hosted::tests::hosted_pending_feature_edit_settles_headlessly_and_reaps_worker ... ok
+test hosted::tests::box_owned_roundtrip_invalid_draft_apply_edit_cancel_stale_epoch_undo_and_cpu_mesh ... ok
+test hosted::tests::unsupported_open_tool_and_edit_feature_refuse_before_dispatch_preserving_state ... ok
+test apply_off_thread_tests::changed_document_rejects_a_completed_result ... ok
+test apply_off_thread_tests::ok_computing_off_the_window_thread_does_not_apply_in_the_frame_it_starts ... ok
+test apply_off_thread_tests::cancel_while_computing_applies_nothing ... ok
+test apply_off_thread_tests::ok_computes_off_the_window_thread_saying_so_then_applies ... ok
+test dialogs::fillet_chain_pick_tests::desktop_box_dialog_apply_edit_cancel_and_history_preserve_analytic_results ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 11137 filtered out; finished in 4.40s
+
+=== x86_64 SOLIDCRAFT_FORMS_PROTOTYPE=1 isolation ===
+
+running 1 test
+test hosted::tests::hosted_constructor_avoids_render_worker_and_ambient_forms_env ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11152 filtered out; finished in 0.15s
+
+=== x86_64 scenarios ===
+
+running 2 tests
+test s38_view_anim_no_jump ... ok
+test s01_box_fillet_hole_shell ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 191 filtered out; finished in 19.14s

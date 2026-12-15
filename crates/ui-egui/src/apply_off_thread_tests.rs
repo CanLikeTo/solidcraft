@@ -57,6 +57,9 @@ fn hold_result(h: &mut Harness, different_commands: bool) -> std::sync::mpsc::Se
         cmds: if different_commands { Vec::new() } else { cmds },
         progress: Default::default(),
         quality: Default::default(),
+        #[cfg(not(target_arch = "wasm32"))]
+        worker: None,
+        cancel_on_drop: true,
     });
     finish
 }

@@ -11,12 +11,24 @@ pub(crate) struct PendingFeatureEdit {
     next_command: Option<String>,
     pub(crate) marker: Option<usize>,
     pub(crate) started: f64,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PendingFeatureEdit {
     pub(crate) fn cancel(&mut self) {
         self.feature = None;
         self.next_command = None;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_worker(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_worker(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.worker.take()
     }
 
     /// The feature whose editor this prepares, until the preparation is cancelled.
@@ -120,51 +132,90 @@ impl SolveApp {
         };
         let (tx, done) = std::sync::mpsc::channel();
         #[cfg(not(target_arch = "wasm32"))]
-        if let Err(error) = std::thread::Builder::new().name("feature edit".into()).spawn(move || {
-            let _ = tx.send(compute());
-        }) {
-            self.set_status(format!("could not prepare feature editor: {error}"), true);
-            return;
-        }
+        let worker = {
+            let vfs_context = solidcraft_engine::io::vfs::ThreadContext::current();
+            let wake = self.hosted_wake.clone();
+            match std::thread::Builder::new().name("feature edit".into()).stack_size(8 * 1024 * 1024).spawn(move || {
+                let result = vfs_context.run(compute);
+                let _ = tx.send(result);
+                if let Some(wake) = wake {
+                    wake();
+                }
+            }) {
+                Ok(handle) => Some(handle),
+                Err(error) => {
+                    self.set_status(format!("could not prepare feature editor: {error}"), true);
+                    return;
+                }
+            }
+        };
         #[cfg(target_arch = "wasm32")]
         let _ = tx.send(compute());
-        self.pending_feature_edit =
-            Some(PendingFeatureEdit { source, done, feature: Some(feature), next_command: None, marker, started: crate::now_ms() });
+        self.pending_feature_edit = Some(PendingFeatureEdit {
+            source,
+            done,
+            feature: Some(feature),
+            next_command: None,
+            marker,
+            started: crate::now_ms(),
+            #[cfg(not(target_arch = "wasm32"))]
+            worker,
+        });
     }
 
-    pub(crate) fn poll_feature_edit(&mut self, ctx: &egui::Context) {
+    /// Headless completion step for pending feature-edit preparation, shared by desktop
+    /// [`Self::poll_feature_edit`] and hosted mode without requiring an `egui::Context`.
+    /// Returns `(still_pending, state_changed)`.
+    pub(crate) fn step_pending_feature_edit(&mut self, cancel_requested: bool) -> (bool, bool) {
         // A tab switch cancels opening the editor, but its original model still belongs
         // to that design. Finish its guarded restoration in its own inactive slot.
+        let mut still_pending = false;
         let mut finished_background = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut finished_handles = Vec::new();
         for slot in self.docs.background_mut() {
-            let Some(pending) = slot.pending_feature_edit.take() else { continue };
+            let Some(mut pending) = slot.pending_feature_edit.take() else { continue };
             match pending.result() {
                 None => {
                     slot.pending_feature_edit = Some(pending);
-                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    still_pending = true;
                 }
                 Some(Ok((original, _))) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(handle) = pending.take_worker() {
+                        finished_handles.push(handle);
+                    }
                     let _ = slot.session.restore_editor(&pending.source, original);
                     finished_background = true;
                 }
                 Some(Err(_)) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(handle) = pending.take_worker() {
+                        finished_handles.push(handle);
+                    }
                     finished_background = true;
                 }
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.finished_workers.extend(finished_handles);
         if finished_background {
             crate::documents::release_idle_background_forms(self);
         }
-        let Some(mut pending) = self.pending_feature_edit.take() else { return };
-        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-            self.esc_handled = true;
+        let Some(mut pending) = self.pending_feature_edit.take() else {
+            return (still_pending, finished_background);
+        };
+        if cancel_requested {
             pending.cancel();
         }
         let Some(result) = pending.result() else {
             self.pending_feature_edit = Some(pending);
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
-            return;
+            return (true, finished_background);
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(handle) = pending.take_worker() {
+            self.finished_workers.push(handle);
+        }
         use crate::operations::{Outcome, ended};
         match result {
             Ok((original, rolled)) => {
@@ -174,7 +225,7 @@ impl SolveApp {
                 if let Err(error) = self.session.restore_editor(&pending.source, restore) {
                     ended(self, "feature_edit", Outcome::Failed(error.to_string()));
                     self.set_status(error.to_string(), true);
-                    return;
+                    return (still_pending, true);
                 }
                 ended(self, "feature_edit", if pending.opens() { Outcome::Done } else { Outcome::Cancelled });
                 if let Some(feature) = pending.feature {
@@ -187,6 +238,20 @@ impl SolveApp {
                 ended(self, "feature_edit", Outcome::Failed(error.clone()));
                 self.set_status(error, true);
             }
+        }
+        (still_pending, true)
+    }
+
+    pub(crate) fn poll_feature_edit(&mut self, ctx: &egui::Context) {
+        let cancel_requested = if self.pending_feature_edit.is_some() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.esc_handled = true;
+            true
+        } else {
+            false
+        };
+        let (still_pending, _) = self.step_pending_feature_edit(cancel_requested);
+        if still_pending {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
     }
 }

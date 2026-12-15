@@ -1172,12 +1172,31 @@ pub struct Applying {
     pub(crate) cmds: Vec<(String, Value)>,
     pub(crate) progress: std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
     pub(crate) quality: solidcraft_engine::doc::display_quality::DisplayQuality,
+    /// Owned handle for the `"apply"` worker thread so hosted lifecycle can deterministically join
+    /// finished workers instead of detaching them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) worker: Option<std::thread::JoinHandle<()>>,
+    /// Desktop cancels running computations when `Applying` is dropped (e.g. Cancel/Escape);
+    /// hosted mode sets this to `false` so shutdown/timeouts preserve `cancel_running_operation: false`.
+    pub(crate) cancel_on_drop: bool,
 }
 
 impl Applying {
     fn finished(&mut self) -> Option<Result<solidcraft_engine::ComputedCommands, String>> {
         if !self.seen {
             self.seen = true;
+            // Buffer an already-ready worker result without adopting it on the first observation
+            // so hosted `has_ready_or_unseen()` remains true even if the worker's wake signal was
+            // already consumed before this step ran.
+            if self.ready.is_none() {
+                match self.done.try_recv() {
+                    Ok(result) => self.ready = Some(result),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.ready = Some(Err("feature computation ended without a result".into()));
+                    }
+                }
+            }
             return None;
         }
         self.ready.take().or_else(|| match self.done.try_recv() {
@@ -1186,11 +1205,24 @@ impl Applying {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("feature computation ended without a result".into())),
         })
     }
+
+    /// Whether a follow-up hosted poll is needed right away because `finished()` skipped on its
+    /// first observation (`!seen`) or a result is already buffered in `ready`.
+    pub(crate) fn has_ready_or_unseen(&self) -> bool {
+        !self.seen || self.ready.is_some()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_worker(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.worker.take()
+    }
 }
 
 impl Drop for Applying {
     fn drop(&mut self) {
-        self.progress.cancel();
+        if self.cancel_on_drop {
+            self.progress.cancel();
+        }
     }
 }
 
@@ -1252,10 +1284,18 @@ pub(crate) fn begin_applying(app: &SolveApp, d: &Dialog) -> Option<Applying> {
     }
     let computation = DialogComputation::new(app, d).ok()?;
     let cmds = computation.cmds.clone();
+    let wake = app.hosted_wake.clone();
+    let cancel_on_drop = !app.hosted_mode;
+    #[cfg(any(test, feature = "test-support"))]
+    let hosted_hook = app.hosted_apply_hook.clone();
     #[cfg(test)]
     let gate = app.apply_gate.clone();
-    Some(start_applying(cmds, display_quality(app), crate::now_ms(), wait, move || {
+    Some(start_applying(cmds, display_quality(app), crate::now_ms(), wait, wake, cancel_on_drop, move || {
         let result = computation.compute();
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(hook) = hosted_hook {
+            hook();
+        }
         #[cfg(test)]
         if let Some(gate) = gate {
             let _ = gate.lock().unwrap().recv();
@@ -1270,44 +1310,56 @@ fn start_applying(
     quality: solidcraft_engine::doc::display_quality::DisplayQuality,
     started: f64,
     wait: std::time::Duration,
+    wake: Option<crate::HostedWakeFn>,
+    cancel_on_drop: bool,
     compute: impl FnOnce() -> Result<solidcraft_engine::ComputedCommands, String> + Send + 'static,
 ) -> Applying {
     let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
     let watching = progress.clone();
+    let vfs_context = solidcraft_engine::io::vfs::ThreadContext::current();
     let (tx, rx) = std::sync::mpsc::channel();
-    let worker = std::thread::Builder::new().name("apply".into());
-    // Editor replay and display warm-up share this worker. A rectangular pattern with cut
-    // copies can exhaust the default Windows stack during OK.
-    #[cfg(target_os = "windows")]
-    let worker = worker.stack_size(8 * 1024 * 1024);
+    // Editor replay and display warm-up share this worker. Give it an 8 MiB stack on all native
+    // platforms (matching Linux's main-thread stack) so deep patterns/edits never overflow Rust's
+    // 2 MiB default child-thread stack.
+    let worker = std::thread::Builder::new().name("apply".into()).stack_size(8 * 1024 * 1024);
     let worker = worker.spawn(move || {
-        let result = solidcraft_engine::doc::progress::watch(watching.clone(), || {
-            let prepared = compute()?;
-            if watching.is_cancelled() {
-                return Err("feature computation cancelled".into());
-            }
-            prepared.warm_display(quality, || !watching.is_cancelled()).map_err(|e| e.to_string())?;
-            if watching.is_cancelled() {
-                return Err("feature computation cancelled".into());
-            }
-            Ok(prepared)
+        let result = vfs_context.run(|| {
+            solidcraft_engine::doc::progress::watch(watching.clone(), || {
+                let prepared = compute()?;
+                if watching.is_cancelled() {
+                    return Err("feature computation cancelled".into());
+                }
+                prepared.warm_display(quality, || !watching.is_cancelled()).map_err(|e| e.to_string())?;
+                if watching.is_cancelled() {
+                    return Err("feature computation cancelled".into());
+                }
+                Ok(prepared)
+            })
         });
         let _ = tx.send(result);
+        if let Some(wake) = wake {
+            wake();
+        }
     });
-    let ready = match worker {
-        Err(error) => Some(Err(format!("could not start feature computation: {error}"))),
-        Ok(_) => match rx.recv_timeout(wait) {
-            Ok(result) => Some(result),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(Err("feature computation ended without a result".into())),
-        },
+    let (worker_handle, ready) = match worker {
+        Err(error) => (None, Some(Err(format!("could not start feature computation: {error}")))),
+        Ok(handle) => {
+            let ready = match rx.recv_timeout(wait) {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(Err("feature computation ended without a result".into())),
+            };
+            (Some(handle), ready)
+        }
     };
-    Applying { done: rx, ready, seen: false, started, cmds, progress, quality }
+    Applying { done: rx, ready, seen: false, started, cmds, progress, quality, worker: worker_handle, cancel_on_drop }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn warm_applying(app: &SolveApp, prepared: solidcraft_engine::ComputedCommands, cmds: Vec<(String, Value)>, started: f64) -> Option<Applying> {
-    Some(start_applying(cmds, display_quality(app), started, std::time::Duration::ZERO, move || Ok(prepared)))
+    Some(start_applying(cmds, display_quality(app), started, std::time::Duration::ZERO, app.hosted_wake.clone(), !app.hosted_mode, move || {
+        Ok(prepared)
+    }))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -7853,7 +7905,15 @@ pub(crate) fn step_dialog_lifecycle(app: &mut SolveApp, mut d: Dialog, input: Di
         let commands = app.applying.as_ref().map(|job| job.cmds.clone());
         let quality = app.applying.as_ref().map(|job| job.quality);
         let started = app.applying.as_ref().map_or_else(crate::now_ms, |job| job.started);
-        app.applying = None;
+        let finished_job = app.applying.take();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(mut job) = finished_job
+            && let Some(handle) = job.take_worker()
+        {
+            app.finished_workers.push(handle);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = finished_job;
         let current = apply_commands(app, &d).ok();
         let source_current = result.as_ref().is_ok_and(|prepared| prepared.is_current(&app.session));
         if current.is_some() && current != commands && source_current {

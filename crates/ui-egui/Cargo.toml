@@ -33,6 +33,8 @@ usage-stats = ["dep:getrandom", "solidcraft-engine/usage-stats"]
 # update installs (App Review guideline 2.5.2). Never a default feature; every other build is
 # unchanged.
 mas = ["solidcraft-engine/mas"]
+# Tests only: deterministic hooks for hosted off-thread apply synchronization and UI runtime probes.
+test-support = []
 
 [dependencies]
 # det: the transcendental functions, the same bits on every platform (#13866).

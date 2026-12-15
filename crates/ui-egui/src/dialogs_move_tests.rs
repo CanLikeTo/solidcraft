@@ -745,6 +745,9 @@ fn a_ctrl_or_shift_click_holds_bodies_while_move_computes() {
         cmds: Vec::new(),
         progress: Default::default(),
         quality: Default::default(),
+        #[cfg(not(target_arch = "wasm32"))]
+        worker: None,
+        cancel_on_drop: true,
     });
     h.step(&json!({ "click": { "world": [40, 10, 10] }, "ctrl": true })).unwrap();
     h.step(&json!({ "click": { "world": [10, 10, 10] }, "shift": true })).unwrap();
@@ -3771,6 +3774,9 @@ fn escape_while_move_computes_cancels_the_operation_not_the_places() {
         cmds: Vec::new(),
         progress: Default::default(),
         quality: Default::default(),
+        #[cfg(not(target_arch = "wasm32"))]
+        worker: None,
+        cancel_on_drop: true,
     });
     h.step(&json!({"key": "Escape"})).unwrap();
     assert!(h.app.applying.is_none(), "Esc cancels the operation that was computing");

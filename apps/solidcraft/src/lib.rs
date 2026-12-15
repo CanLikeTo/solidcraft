@@ -50,6 +50,7 @@ mod open_documents;
 mod open_with;
 mod openaxis;
 mod own_runner;
+pub mod serve;
 mod single_instance;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 mod space_mouse;
@@ -1904,21 +1905,47 @@ pub fn run() -> eframe::Result {
     // crates, so a new commit rebuilds only the programs.
     solidcraft_engine::io::set_source_commit(solidcraft_cli::COMMIT);
     solidcraft_ui_egui::help::set_build(solidcraft_cli::SHORT_COMMIT, solidcraft_cli::BUILD_DATE);
-    // `solidcraft --gpu-probe <api>`: the graphics start-up test's child (`gpu_probe`). It runs
-    // before anything else: no window, no crash handler, nothing written.
-    if std::env::args_os().nth(1).is_some_and(|a| a == gpu_probe::ARG) {
-        let rest: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
-        let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
-        gpu_probe::child(&rest, adapter.as_deref(), |backend| wgpu_options(false, backend));
-    }
-    // One engine binary serves the window and the CLI: each package's `solidcraft-cli` starts this
-    // program with `--cli` (packaging/*/package.*). The CLI never enters the watchdog: it has no
-    // window to lose and no design to restore. On Windows it loads none of the window's libraries
-    // (they are delay-loaded, build.rs), so it also runs on Server Core.
-    if solidcraft_cli::invoked_as_cli() {
-        #[cfg(target_os = "windows")]
-        cli_console::attach_to_the_launchers_console();
-        cli_exit(solidcraft_cli::run());
+    // Mode selection and conflict validation run before GPU probe, CLI delegation, watchdog, or
+    // desktop startup so conflicting mode flags fail clearly while preserving existing desktop,
+    // positional-file, `--cli`, and MCP dispatch boundaries (D01 / M1/T03).
+    let mut raw_args = std::env::args_os();
+    let program = raw_args.next();
+    let rest_args: Vec<std::ffi::OsString> = raw_args.collect();
+    match serve::cli::classify_launch(program.as_deref(), &rest_args) {
+        Ok(serve::cli::LaunchMode::ServeInfo(info)) => {
+            #[cfg(target_os = "windows")]
+            cli_console::attach_to_the_launchers_console();
+            serve::run_info(info);
+            return Ok(());
+        }
+        Ok(serve::cli::LaunchMode::Serve(serve_args)) => {
+            #[cfg(target_os = "windows")]
+            cli_console::attach_to_the_launchers_console();
+            cli_exit(serve::run_cli(serve_args));
+        }
+        Err(usage_error) => {
+            #[cfg(target_os = "windows")]
+            cli_console::attach_to_the_launchers_console();
+            solidcraft_engine::note!("error: {usage_error}");
+            cli_exit(std::process::ExitCode::FAILURE);
+        }
+        // `solidcraft --gpu-probe <api>`: the graphics start-up test's child (`gpu_probe`). It runs
+        // before anything else: no window, no crash handler, nothing written.
+        Ok(serve::cli::LaunchMode::GpuProbe) => {
+            let rest: Vec<String> = rest_args.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+            let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
+            gpu_probe::child(&rest, adapter.as_deref(), |backend| wgpu_options(false, backend));
+        }
+        // One engine binary serves the window and the CLI: each package's `solidcraft-cli` starts
+        // this program with `--cli` (packaging/*/package.*). The CLI never enters the watchdog: it
+        // has no window to lose and no design to restore. On Windows it loads none of the window's
+        // libraries (they are delay-loaded, build.rs), so it also runs on Server Core.
+        Ok(serve::cli::LaunchMode::Cli) => {
+            #[cfg(target_os = "windows")]
+            cli_console::attach_to_the_launchers_console();
+            cli_exit(solidcraft_cli::run());
+        }
+        Ok(serve::cli::LaunchMode::Desktop) => {}
     }
     // The agent chat starts this executable with `--cli` as its agent's MCP server.
     solidcraft_ui_egui::agent_chat::set_runs_cli();
@@ -2053,7 +2080,7 @@ pub fn run() -> eframe::Result {
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: solidcraft [--control PORT] [--sample] [--theme-file THEME.json] [--crash-log] [--safe-mode] [--new-instance] [--read-only] [--max-file-size SIZE] [--view model|sketch|sheet|render|animation] [--open-url solidcraft://workshop/...] [design.sc | part.step]"
+                    "usage: solidcraft [--control PORT] [--sample] [--theme-file THEME.json] [--crash-log] [--safe-mode] [--new-instance] [--read-only] [--max-file-size SIZE] [--view model|sketch|sheet|render|animation] [--open-url solidcraft://workshop/...] [design.sc | part.step]\n       solidcraft --serve --workspace DIR [--listen ADDR]"
                 );
                 return Ok(());
             }

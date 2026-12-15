@@ -460,6 +460,18 @@ pub fn use_import_cache_dir(dir: std::path::PathBuf) {
     let _ = IMPORT_CACHE_DIR.set(dir);
 }
 
+/// Pin this process's reused imports to `dir`, failing with the previously configured path when a
+/// different cache root was already installed in this process.
+pub fn try_use_import_cache_dir(dir: std::path::PathBuf) -> std::result::Result<(), std::path::PathBuf> {
+    let active = IMPORT_CACHE_DIR.get_or_init(|| dir.clone());
+    if active == &dir { Ok(()) } else { Err(active.clone()) }
+}
+
+/// Return the explicitly pinned import cache directory, if one has been configured for this process.
+pub fn configured_import_cache_dir() -> Option<&'static std::path::Path> {
+    IMPORT_CACHE_DIR.get().map(std::path::PathBuf::as_path)
+}
+
 pub(super) fn import_cache() -> Option<solidcraft_io::ImportCache> {
     if cfg!(target_arch = "wasm32") {
         return None;
