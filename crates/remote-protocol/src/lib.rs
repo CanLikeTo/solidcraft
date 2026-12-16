@@ -11,6 +11,11 @@ use cad_mesh::{Mesh, MeshBufferLimits};
 use serde::{Deserialize, Serialize};
 use solidcraft_ui_intent::{Described, Intent};
 
+pub mod wire;
+
+#[cfg(test)]
+mod wire_tests;
+
 /// Conservative buffer limits for validating display meshes crossing the remote boundary (C05/C10).
 pub const PROOF_MESH_LIMITS: MeshBufferLimits = MeshBufferLimits {
     positions: 2_000_000,

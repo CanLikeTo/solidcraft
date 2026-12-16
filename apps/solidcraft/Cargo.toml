@@ -105,6 +105,13 @@ keyring = { version = "3.6", default-features = false, features = ["apple-native
 # domain socket on Linux and macOS, a named pipe on Windows, both local to the user.
 interprocess = "2.4"
 
+# Bounded loopback HTTP/1 transport (MIT OR Apache-2.0).
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
 quick-xml = { workspace = true }
 # The window events eframe asks the app about before painting (`App::repaint_on_window_event`);
@@ -170,6 +177,8 @@ libc = "0.2"
 # A shutdown's SIGTERM closes the app cleanly (src/system_quit.rs, src/serve/signals.rs), through
 # a safe API (no unsafe); its signal-hook-registry is already in the tree.
 signal-hook = { version = "0.4.5", default-features = false, features = ["iterator"] }
+# Atomic private server token creation (MIT OR Apache-2.0).
+tempfile = "3.27"
 # Safe Unix process/fs queries: watchdog stop signals (src/watchdog.rs), workspace effective-UID
 # ownership checks and O_NOFOLLOW lock opens (src/serve/workspace.rs); already in the tree through
 # crates/io (MIT OR Apache-2.0).

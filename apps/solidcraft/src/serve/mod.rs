@@ -1,23 +1,25 @@
-//! Native server mode startup, workspace locking, hosted controller owner lifecycle, and
-//! graceful shutdown (D01, D02, D03, C03, C08 / M1/T03).
-//!
-//! Server transport lives here at the app layer; T04 will attach the authenticated HTTP server to
-//! the bound listener and [`HostedHandle`] exposed by [`HostedRuntime`].
+//! Native server startup, workspace locking, hosted controller lifecycle and authenticated HTTP.
 
+mod auth;
 pub mod cli;
+mod http;
 pub mod lifecycle;
 pub mod signals;
 #[cfg(test)]
 mod tests;
 pub mod workspace;
 
-use std::io::Write as _;
+use std::io::{self, Write as _};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use log::{LevelFilter, Log, Metadata, Record};
+use solidcraft_remote_protocol::wire::{Counter, Lifecycle, PersistenceState, StateHead};
 
+use auth::{BearerToken, TOKEN_FILE_NAME};
 use cli::{ServeArgs, ServeInfo};
-use lifecycle::{DEFAULT_SHUTDOWN_GRACE, HostedRuntime, RuntimeConfig};
+use http::HttpServer;
+use lifecycle::{DEFAULT_SHUTDOWN_GRACE, HostedRuntime, HostedStatus, LifecyclePhase, RuntimeConfig};
 use signals::SignalGuard;
 
 struct ServeStderrLogger {
@@ -26,7 +28,8 @@ struct ServeStderrLogger {
 
 impl Log for ServeStderrLogger {
     fn enabled(&self, metadata: &Metadata) -> bool {
-        metadata.level() <= self.level
+        // Never forward HTTP/parser dependency traces, which may contain request metadata.
+        metadata.level() <= self.level && metadata.target().starts_with("solidcraft")
     }
 
     fn log(&self, record: &Record) {
@@ -63,31 +66,57 @@ pub fn run_info(info: ServeInfo) {
     let _ = out.flush();
 }
 
+fn state_head(status: &HostedStatus) -> StateHead {
+    StateHead {
+        server_epoch: status.server_epoch.clone(),
+        document_id: status.last_completed.document_id.clone(),
+        document_revision: Counter(status.last_completed.document_revision),
+        snapshot: None, // Only T05-published, immutable wire snapshots may be referenced here.
+        lifecycle: match status.phase {
+            LifecyclePhase::Starting => Lifecycle::Starting,
+            LifecyclePhase::Ready => Lifecycle::Ready,
+            LifecyclePhase::Stopping | LifecyclePhase::ShutdownTimedOut => Lifecycle::Stopping,
+            LifecyclePhase::Stopped => Lifecycle::Stopped,
+        },
+        persistence: PersistenceState {
+            dirty: status.persistence.has_unsaved_changes,
+            saved_revision: status.persistence.saved_revision.map(Counter),
+            recovery_available: status.persistence.recovery_available,
+        },
+    }
+}
+
+fn start_server(args: ServeArgs) -> io::Result<(HostedRuntime, HttpServer, PathBuf)> {
+    let config = RuntimeConfig::new(args.listen, args.workspace);
+    let mut runtime = HostedRuntime::start(config).map_err(io::Error::other)?;
+    let signal_handle = runtime.handle();
+    let signals = SignalGuard::install(move || signal_handle.request_shutdown())
+        .map_err(|error| io::Error::other(format!("could not install serve signal handler: {error}")))?;
+    runtime.attach_signals(signals);
+
+    let create_token = args.token_file.is_none();
+    let token_path = args.token_file.unwrap_or_else(|| runtime.workspace_lock_path().with_file_name(TOKEN_FILE_NAME));
+    let token = BearerToken::load(&token_path, create_token).map_err(|error| io::Error::new(error.kind(), format!("HTTP token file: {error}")))?;
+    let listener = runtime.take_listener().ok_or_else(|| io::Error::other("missing loopback HTTP listener"))?;
+    let reader = runtime.handle();
+    let failure = runtime.handle();
+    let http = HttpServer::start(listener, token, move || state_head(&reader.status()), move || failure.request_shutdown())?;
+    Ok((runtime, http, token_path))
+}
+
 /// Execute `solidcraft --serve` end-to-end and return the process exit code.
 pub fn run_cli(args: ServeArgs) -> ExitCode {
     init_rust_log_from_env();
 
-    let config = RuntimeConfig::new(args.listen, args.workspace);
-    let mut runtime = match HostedRuntime::start(config) {
-        Ok(runtime) => runtime,
+    let (runtime, http, token_path) = match start_server(args) {
+        Ok(started) => started,
         Err(err) => {
-            solidcraft_engine::note!("error: {err}");
+            solidcraft_engine::note!("error: could not start serve mode: {err}");
             return ExitCode::FAILURE;
         }
     };
 
-    let signal_handle = runtime.handle();
-    match SignalGuard::install(move || signal_handle.request_shutdown()) {
-        Ok(guard) => runtime.attach_signals(guard),
-        Err(err) => {
-            solidcraft_engine::note!("error: could not install serve signal handler: {err}");
-            let _ = runtime.shutdown(DEFAULT_SHUTDOWN_GRACE);
-            return ExitCode::FAILURE;
-        }
-    }
-
-    // Report readiness ONLY after workspace lock, loopback listener bind, owner initialization,
-    // initial cached status publication, and signal installation have all succeeded.
+    // HTTP, auth, the owner and signal handling must all be ready before announcing the listener.
     let status = runtime.status();
     {
         let mut out = std::io::stdout().lock();
@@ -95,12 +124,17 @@ pub fn run_cli(args: ServeArgs) -> ExitCode {
         let _ = writeln!(out, "server_epoch={}", status.server_epoch);
         let _ = writeln!(out, "listen={}", status.bound_addr);
         let _ = writeln!(out, "workspace={}", runtime.workspace_root().display());
-        let _ = writeln!(out, "http=unavailable (M1/T03 lifecycle foundation; HTTP transport arrives in T04)");
-        let _ = writeln!(out, "persistence=in_memory_only (recovery unavailable at M1/T03)");
+        let _ = writeln!(out, "http=authenticated");
+        let _ = writeln!(out, "token_file={token_path:?}");
+        let _ = writeln!(out, "persistence=in_memory_only");
         let _ = out.flush();
     }
 
     runtime.wait_for_shutdown_request();
+    let http_result = http.stop();
+    if let Err(err) = &http_result {
+        solidcraft_engine::note!("error: serve HTTP stopped: {err}");
+    }
 
     match runtime.shutdown(DEFAULT_SHUTDOWN_GRACE) {
         Ok(report) => {
@@ -111,7 +145,7 @@ pub fn run_cli(args: ServeArgs) -> ExitCode {
                 report.discarded_idle_draft,
                 report.workers_reaped,
             );
-            ExitCode::SUCCESS
+            if http_result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         }
         Err(timed_out) => {
             solidcraft_engine::note!("error: {}", timed_out.summary());

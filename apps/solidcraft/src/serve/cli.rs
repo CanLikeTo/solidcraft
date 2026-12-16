@@ -18,6 +18,8 @@ pub struct ServeArgs {
     pub listen: SocketAddr,
     /// User-supplied workspace path (absolute or relative; resolved and validated at startup).
     pub workspace: PathBuf,
+    /// Read an existing private bearer token instead of using the workspace's token file.
+    pub token_file: Option<PathBuf>,
 }
 
 /// Informational exit requested in `--serve` mode before touching filesystem or sockets.
@@ -44,20 +46,21 @@ pub enum LaunchMode {
 
 /// Serve-mode usage text printed for `solidcraft --serve --help`.
 pub const SERVE_USAGE: &str = "\
-usage: solidcraft --serve --workspace DIR [--listen ADDR] [--help] [--version]
+usage: solidcraft --serve --workspace DIR [--listen ADDR] [--token-file PATH] [--help] [--version]
 
-Starts SolidCraft in headless native server mode (M1/T03 lifecycle foundation).
+Starts SolidCraft in headless native server mode with an authenticated loopback HTTP API.
 
 options:
   --serve                 Run the headless hosted native controller instead of the desktop window
   --workspace DIR         Required private workspace directory (created privately if absent)
   --listen ADDR           Loopback numeric IP:PORT to bind (default: 127.0.0.1:8080; supports [::1]:PORT and port 0)
+  --token-file PATH       Read an existing private bearer token file instead of DIR/.solidcraft-server/http.token
   -h, --help              Show this help text and exit
   -V, --version           Show the SolidCraft version and exit
 
 notes:
   - Only numeric loopback addresses are accepted (hostnames, wildcards, and non-loopback IPs are rejected).
-  - HTTP transport and authentication are not yet enabled in this milestone (owned by T04).
+  - The API requires a bearer token. Remote edits and browser assets are not available in this milestone.
   - Document state is in-memory only; autosave and recovery are unavailable in this milestone (owned by T11).
   - Set RUST_LOG=error|warn|info|debug|trace for stderr diagnostics.";
 
@@ -65,11 +68,17 @@ fn is_cli_binary_name(program: &OsStr) -> bool {
     std::path::Path::new(program).file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("solidcraft-cli"))
 }
 
+fn serve_value_flag(text: &str) -> Option<&'static str> {
+    match text.split('=').next()? {
+        "--listen" => Some("--listen"),
+        "--workspace" => Some("--workspace"),
+        "--token-file" => Some("--token-file"),
+        _ => None,
+    }
+}
+
 fn is_serve_flag_token(arg: &OsStr) -> bool {
-    let Some(text) = arg.to_str() else {
-        return false;
-    };
-    text == "--serve" || text == "--listen" || text.starts_with("--listen=") || text == "--workspace" || text.starts_with("--workspace=")
+    arg.to_str().is_some_and(|text| text == "--serve" || serve_value_flag(text).is_some())
 }
 
 fn desktop_flag_takes_value(flag: &str) -> bool {
@@ -178,18 +187,9 @@ pub fn classify_launch(program: Option<&OsStr>, args: &[OsString]) -> Result<Lau
                 i = i.saturating_add(1);
                 continue;
             }
-            if text == "--listen" || text.starts_with("--listen=") {
-                if stray_serve_option.is_none() {
-                    stray_serve_option = Some("--listen");
-                }
-                i = i.saturating_add(if text == "--listen" { 2 } else { 1 });
-                continue;
-            }
-            if text == "--workspace" || text.starts_with("--workspace=") {
-                if stray_serve_option.is_none() {
-                    stray_serve_option = Some("--workspace");
-                }
-                i = i.saturating_add(if text == "--workspace" { 2 } else { 1 });
+            if let Some(flag) = serve_value_flag(text) {
+                stray_serve_option.get_or_insert(flag);
+                i = i.saturating_add(if text == flag { 2 } else { 1 });
                 continue;
             }
             if desktop_flag_takes_value(text) {
@@ -212,7 +212,8 @@ pub fn classify_launch(program: Option<&OsStr>, args: &[OsString]) -> Result<Lau
 
 fn parse_serve_args(args: &[OsString]) -> Result<LaunchMode, String> {
     let mut listen: Option<SocketAddr> = None;
-    let mut workspace: Option<PathBuf> = None;
+    let mut workspace = None;
+    let mut token_file = None;
     let mut info: Option<ServeInfo> = None;
     let mut i = 0usize;
 
@@ -257,29 +258,23 @@ fn parse_serve_args(args: &[OsString]) -> Result<LaunchMode, String> {
                 listen = Some(parse_loopback_listen(val_str)?);
                 i = i.saturating_add(1);
             }
-            "--workspace" => {
-                let Some(val) = args.get(i.saturating_add(1)) else {
-                    return Err("`--workspace` requires a directory path".into());
+            s if let Some(flag @ ("--workspace" | "--token-file")) = serve_value_flag(s) => {
+                let (value, consumed) = match s.split_once('=') {
+                    Some((_, value)) => (OsStr::new(value), 1),
+                    None => {
+                        let value = args.get(i.saturating_add(1)).ok_or_else(|| format!("`{flag}` requires a path"))?;
+                        (value.as_os_str(), 2)
+                    }
                 };
-                if val.is_empty() {
-                    return Err("`--workspace` path must not be empty".into());
+                if value.is_empty() {
+                    return Err(format!("`{flag}` path must not be empty"));
                 }
-                if workspace.is_some() {
-                    return Err("`--workspace` may be specified only once".into());
+                let destination = if flag == "--workspace" { &mut workspace } else { &mut token_file };
+                if destination.is_some() {
+                    return Err(format!("`{flag}` may be specified only once"));
                 }
-                workspace = Some(PathBuf::from(val));
-                i = i.saturating_add(2);
-            }
-            s if s.starts_with("--workspace=") => {
-                let val = s.strip_prefix("--workspace=").unwrap_or_default();
-                if val.is_empty() {
-                    return Err("`--workspace` path must not be empty".into());
-                }
-                if workspace.is_some() {
-                    return Err("`--workspace` may be specified only once".into());
-                }
-                workspace = Some(PathBuf::from(val));
-                i = i.saturating_add(1);
+                *destination = Some(PathBuf::from(value));
+                i = i.saturating_add(consumed);
             }
             "--cli" | "--gpu-probe" | "--sample" | "--control" | "--safe-mode" | "--new-instance" | "--read-only" | "--theme-file" | "--view"
             | "--open-url" | "--crash-log" => {
@@ -318,5 +313,5 @@ fn parse_serve_args(args: &[OsString]) -> Result<LaunchMode, String> {
         return Err("`--serve` requires `--workspace DIR`".into());
     };
 
-    Ok(LaunchMode::Serve(ServeArgs { listen: listen.unwrap_or(DEFAULT_LISTEN_ADDR), workspace }))
+    Ok(LaunchMode::Serve(ServeArgs { listen: listen.unwrap_or(DEFAULT_LISTEN_ADDR), workspace, token_file }))
 }

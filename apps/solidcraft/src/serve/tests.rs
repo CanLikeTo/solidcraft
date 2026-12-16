@@ -126,15 +126,23 @@ fn cli_parses_serve_defaults_loopback_and_help_version() {
 
     assert_eq!(
         classify_launch(Some(&bin), &os(&["--serve", "--workspace", "./workspace"])),
-        Ok(LaunchMode::Serve(ServeArgs { listen: DEFAULT_LISTEN_ADDR, workspace: PathBuf::from("./workspace") }))
+        Ok(LaunchMode::Serve(ServeArgs { listen: DEFAULT_LISTEN_ADDR, workspace: PathBuf::from("./workspace"), token_file: None }))
     );
     assert_eq!(
         classify_launch(Some(&bin), &os(&["--serve", "--workspace", "./workspace", "--listen", "127.0.0.1:0"])),
-        Ok(LaunchMode::Serve(ServeArgs { listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), workspace: PathBuf::from("./workspace") }))
+        Ok(LaunchMode::Serve(ServeArgs {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            workspace: PathBuf::from("./workspace"),
+            token_file: None,
+        }))
     );
     assert_eq!(
-        classify_launch(Some(&bin), &os(&["--serve", "--workspace=/abs/ws", "--listen=[::1]:0"])),
-        Ok(LaunchMode::Serve(ServeArgs { listen: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0), workspace: PathBuf::from("/abs/ws") }))
+        classify_launch(Some(&bin), &os(&["--serve", "--workspace=/abs/ws", "--listen=[::1]:0", "--token-file=/private/token"])),
+        Ok(LaunchMode::Serve(ServeArgs {
+            listen: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+            workspace: PathBuf::from("/abs/ws"),
+            token_file: Some(PathBuf::from("/private/token")),
+        }))
     );
     assert_eq!(classify_launch(Some(&bin), &os(&["--serve", "--help"])), Ok(LaunchMode::ServeInfo(ServeInfo::Help)));
     assert_eq!(classify_launch(Some(&bin), &os(&["--serve", "-h"])), Ok(LaunchMode::ServeInfo(ServeInfo::Help)));
@@ -172,6 +180,11 @@ fn cli_rejects_conflicts_stray_flags_non_loopback_and_hostnames() {
         &["--serve", "--workspace", "/tmp/w", "--", "part.sc"],
         &["--listen", "127.0.0.1:8080"],
         &["--workspace", "/tmp/w"],
+        &["--token-file", "/tmp/credential"],
+        &["--serve", "--workspace", "/tmp/w", "--token-file"],
+        &["--serve", "--workspace", "/tmp/w", "--token-file="],
+        &["--serve", "--workspace", "/tmp/w", "--token-file", "/tmp/a", "--token-file=/tmp/b"],
+        &["--cli", "--token-file=/tmp/credential"],
         &["--serve"],
         &["--serve", "--listen", "127.0.0.1:0"],
         &["--serve", "--workspace", "/tmp/a", "--workspace", "/tmp/b"],
@@ -390,7 +403,6 @@ fn hosted_runtime_end_to_end_lifecycle_status_workers_timers_shutdown_and_repeat
             .expect("hosted runtime starts cleanly");
         let status = runtime.status();
         assert_eq!(status.phase, LifecyclePhase::Ready);
-        assert!(!status.http_transport_available, "T03 must truthfully report HTTP unavailable");
         assert!(!status.cancel_running_operation, "R1 advertises cancel_running_operation: false");
         assert!(status.admitting);
         assert_eq!(status.persistence.capability, PersistenceCapability::InMemoryOnly);
@@ -1636,6 +1648,55 @@ fn child_process_dropping_timed_out_runtime_keeps_workspace_locked_until_work_en
     let _ = fs::remove_dir_all(&base);
 }
 
+#[cfg(unix)]
+#[test]
+fn http_credential_preserves_identity_and_refuses_unsafe_files() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::auth::BearerToken;
+
+    let dir = temp_dir("http-token");
+    let ws = HostedWorkspace::acquire(&dir).unwrap();
+    let path = ws.server_dir().join("credential");
+    assert!(matches!(BearerToken::load(&path, false), Err(e) if e.kind() == std::io::ErrorKind::NotFound));
+    let created = BearerToken::load(&path, true).unwrap();
+    let bytes = fs::read_to_string(&path).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    let auth = format!("Bearer {}", bytes.trim_end());
+    assert!(created.matches(auth.as_bytes()));
+    let existing = BearerToken::load(&path, true).unwrap();
+    assert!(existing.matches(auth.as_bytes()));
+    assert!(!existing.matches(format!("{auth} ").as_bytes()));
+    assert!(!existing.matches(b"Basic deliberately-not-a-token"));
+    assert!(fs::read_to_string(&path).unwrap() == bytes);
+
+    let explicit = ws.server_dir().join("explicit");
+    fs::write(&explicit, bytes.as_bytes()).unwrap();
+    fs::set_permissions(&explicit, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(BearerToken::load(&explicit, false), Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied));
+    fs::set_permissions(&explicit, fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(BearerToken::load(&explicit, false).unwrap().matches(auth.as_bytes()));
+
+    let link = ws.server_dir().join("link");
+    symlink(&path, &link).unwrap();
+    assert!(BearerToken::load(&link, true).is_err());
+    let dangling = ws.server_dir().join("dangling");
+    let missing = ws.server_dir().join("missing");
+    symlink(&missing, &dangling).unwrap();
+    assert!(BearerToken::load(&dangling, true).is_err());
+    assert!(!missing.exists());
+
+    let oversized = ws.server_dir().join("oversized");
+    let invalid = "a".repeat(4_096);
+    fs::write(&oversized, &invalid).unwrap();
+    fs::set_permissions(&oversized, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(matches!(BearerToken::load(&oversized, true), Err(e) if e.kind() == std::io::ErrorKind::InvalidData));
+    assert!(fs::read_to_string(&oversized).unwrap() == invalid);
+
+    drop(ws);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// Optional helper verifying the real `solidcraft` executable when `SOLIDCRAFT_SERVE_SMOKE_BIN` is
 /// supplied by the verification runner (headless startup, lock contention, env isolation, SIGTERM).
 #[cfg(unix)]
@@ -1647,6 +1708,9 @@ fn headless_solidcraft_binary_smoke_when_binary_provided() {
 
 #[cfg(unix)]
 fn run_headless_binary_smoke(bin: &Path) {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
     let base = temp_dir("binary-smoke");
     let ws = base.join("workspace");
     let poisoned_settings = base.join("poisoned-settings");
@@ -1716,11 +1780,28 @@ fn run_headless_binary_smoke(bin: &Path) {
     }
     let joined = ready_lines.join("\n");
     assert!(joined.contains("solidcraft serve ready"), "missing ready header:\n{joined}");
-    assert!(joined.contains("http=unavailable"), "must report HTTP unavailable:\n{joined}");
+    assert!(joined.contains("http=authenticated"), "must report authenticated HTTP:\n{joined}");
     assert!(joined.contains("persistence=in_memory_only"), "must report in-memory persistence:\n{joined}");
     let listen_line = ready_lines.iter().find_map(|l| l.strip_prefix("listen=")).expect("missing listen=<addr>");
     let bound: SocketAddr = listen_line.parse().expect("valid bound SocketAddr");
     assert!(bound.ip().is_loopback() && bound.port() > 0, "expected assigned loopback port, got {bound}");
+
+    let token_path = ws.join(SERVER_META_DIR).join(super::auth::TOKEN_FILE_NAME);
+    let token = fs::read_to_string(&token_path).unwrap();
+    assert!(!joined.contains(token.trim_end()), "readiness must never expose the credential");
+    let mut socket = TcpStream::connect_timeout(&bound, Duration::from_secs(3)).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write!(&mut socket, "GET /api/v1/state HTTP/1.1\r\nHost: {bound}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n", token.trim_end())
+        .unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").expect("HTTP response with a body");
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    let head: solidcraft_remote_protocol::wire::StateHead = serde_json::from_str(body).unwrap();
+    let startup_epoch = ready_lines.iter().find_map(|line| line.strip_prefix("server_epoch=")).unwrap();
+    assert_eq!(head.server_epoch, startup_epoch);
+    assert!(!head.document_id.is_empty() && head.snapshot.is_none() && !head.persistence.recovery_available);
+    assert!(!response.contains(token.trim_end()), "HTTP response must never expose the credential");
 
     // Verify poisoned desktop/ambient directories stayed completely empty.
     assert_eq!(fs::read_dir(&poisoned_settings).unwrap().count(), 0);
@@ -1773,6 +1854,7 @@ fn run_headless_binary_smoke(bin: &Path) {
         line2.clear();
     }
     assert!(ready2, "second process did not start after lock release");
+    assert!(fs::read_to_string(&token_path).unwrap() == token, "restart must retain the workspace credential");
     server2.kill().unwrap();
     let _ = server2.wait();
 
